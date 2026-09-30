@@ -1,0 +1,7 @@
+.git
+var
+target
+*.pdf
+tmp
+.env
+__pycache__

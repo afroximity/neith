@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Isolated M0 acceptance, repeated twice. Keeps evidence under var/acceptance-* ."""
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+
+def run(args, **kwargs):
+    kwargs.setdefault('timeout', 180)
+    return subprocess.run(args, cwd=ROOT, text=True, check=True, **kwargs)
+
+def scenario(number):
+    root = ROOT / 'var' / f'acceptance-{uuid.uuid4().hex[:12]}'
+    state, output = root / 'state', root / 'output'
+    state.mkdir(parents=True, mode=0o700)
+    output.mkdir(mode=0o700)
+    config = root / 'compose.json'
+    config.write_text(json.dumps({'services': {'neith': {
+        'image': 'neith-m0-acceptance',
+        'user': f'{os.getuid()}:{os.getgid()}',
+        'environment': {'NEITH_DB': '/state/neith.db', 'NEITH_OUTPUT': '/output', 'NEITH_PROVIDER': 'disabled'},
+        'volumes': [f'{state}:/state', f'{output}:/output'],
+        'network_mode': 'none', 'read_only': True,
+        'cap_drop': ['ALL'], 'security_opt': ['no-new-privileges:true'],
+        'healthcheck': {'test': ['CMD', 'machinectl', 'health'], 'interval': '1s', 'timeout': '12s', 'retries': 15},
+        'stop_grace_period': '1s'
+    }}}))
+    compose = ['docker', 'compose', '-p', root.name, '-f', str(config)]
+    evidence = []
+    def dc(*args, **kwargs):
+        return run(compose + list(args), **kwargs)
+    def ctl(*args, data=None):
+        result = dc('exec', '-T', 'neith', 'machinectl', *args, input=data, capture_output=True)
+        if result.stdout.strip():
+            evidence.append(result.stdout.strip())
+            return json.loads(result.stdout)
+    def inject(event):
+        return ctl('inject', '-', data=json.dumps(event))
+    def wait_state(event_id, expected):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            status = ctl('status')
+            rows = [e for e in status['events'] if e['event_id'] == event_id]
+            if rows and rows[0]['state'] == expected:
+                return rows[0]
+            time.sleep(.2)
+        raise AssertionError(f'{event_id} did not reach {expected}')
+    event = json.loads((ROOT / 'patterns/manual-observation/event.json').read_text())
+    try:
+        dc('up', '-d', '--wait', capture_output=True)
+        ctl('pause')
+        assert inject(event)['result'] == 'recorded'
+        assert wait_state(event['event_id'], 'pending')['attempts'] == 0
+        assert not list(output.iterdir())
+        # A real process kill and container removal, while queue and pause are durable.
+        dc('kill', '-s', 'SIGKILL', 'neith', capture_output=True)
+        dc('down', capture_output=True)
+        dc('up', '-d', '--wait', capture_output=True)
+        assert ctl('status')['paused'] is True
+        assert ctl('status')['memory_records'] == 1
+        assert wait_state(event['event_id'], 'pending')['attempts'] == 0
+        ctl('resume')
+        assert wait_state(event['event_id'], 'delivered')['attempts'] == 1
+        assert inject(event)['result'] == 'deduplicated'
+        jobs = list(output.glob('*/print.txt'))
+        assert len(jobs) == 1
+        assert jobs[0].read_text() == (ROOT / 'scenarios/fixtures/manual-observation.txt').read_text()
+        receipt = json.loads(jobs[0].with_name('receipt.json').read_text())
+        assert receipt['event_id'] == event['event_id']
+        assert receipt['adapter_id'] == 'simulated-printer-1'
+        private = dict(event, event_id=str(uuid.uuid4()), privacy='private', payload={'message': 'PRIVATE_SENTINEL'})
+        inject(private)
+        assert wait_state(private['event_id'], 'suppressed')['attempts'] == 0
+        assert 'PRIVATE_SENTINEL' not in json.dumps(ctl('status'))
+        # Real permission failure, repaired explicitly; source and attempt survive.
+        output.chmod(0o500)
+        failed = dict(event, event_id=str(uuid.uuid4()))
+        inject(failed)
+        assert wait_state(failed['event_id'], 'failed')['attempts'] == 1
+        output.chmod(0o700)
+        assert ctl('retry', failed['event_id'])['queued'] is True
+        assert wait_state(failed['event_id'], 'delivered')['attempts'] == 2
+        assert len(list(output.glob('*/print.txt'))) == 2
+        dc('down', capture_output=True)
+        dc('up', '-d', '--wait', capture_output=True)
+        assert inject(event)['result'] == 'deduplicated'
+        assert ctl('status')['memory_records'] == 3
+        assert len(list(output.glob('*/print.txt'))) == 2
+        logs = dc('logs', '--no-color', capture_output=True).stdout
+        assert 'PRIVATE_SENTINEL' not in logs
+        with sqlite3.connect(state / 'neith.db') as db:
+            assert db.execute('select count(*) from events').fetchone()[0] == 3
+            assert db.execute('select count(*) from attempts').fetchone()[0] == 3
+            assert db.execute('select count(*) from memory').fetchone()[0] == 3
+            original = json.loads(db.execute('select body from events where event_id=?', (failed['event_id'],)).fetchone()[0])
+            assert original == failed
+        # Host-side inspection must not break a long-lived worker's next transaction.
+        after_inspection = dict(event, event_id=str(uuid.uuid4()))
+        inject(after_inspection)
+        assert wait_state(after_inspection['event_id'], 'delivered')['attempts'] == 1
+        ctl('health')
+        assert len(list(output.glob('*/print.txt'))) == 3
+        print(f'Acceptance pass {number}: PASS (kill/recreate, queue, memory, pause, print, suppression, failure, retry, dedupe)')
+    finally:
+        output.chmod(0o700)
+        (root / 'transcript.json').write_text(json.dumps(evidence, indent=2))
+        dc('down', capture_output=True)
+        print(f'Evidence: {root.relative_to(ROOT)}')
+
+if __name__ == '__main__':
+    if os.getuid() == 0:
+        raise SystemExit('Run as a non-root user so the permission-failure drill is meaningful.')
+    run(['docker', 'build', '-t', 'neith-m0-acceptance', '.'], timeout=600)
+    scenario(1)
+    scenario(2)

@@ -1,0 +1,2 @@
+# Golden printer output preserves exact spaces at fixed-width line boundaries.
+scenarios/fixtures/*.txt whitespace=-blank-at-eol

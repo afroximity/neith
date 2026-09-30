@@ -1,0 +1,6 @@
+NEITH / OBSERVATION
+--------------------------------
+The local observation pipeline i
+s ready. No physical device was 
+used.
+--------------------------------

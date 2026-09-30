@@ -1,0 +1,22 @@
+services:
+  neith:
+    build: .
+    user: "${NEITH_UID:-1000}:${NEITH_GID:-1000}"
+    environment:
+      NEITH_DB: /state/neith.db
+      NEITH_OUTPUT: /output
+      NEITH_PROVIDER: "${NEITH_PROVIDER:-disabled}"
+    volumes:
+      - ./var/state:/state
+      - ./var/output:/output
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, machinectl, health]
+      interval: 5s
+      timeout: 12s
+      retries: 3
+      start_period: 5s
+    stop_grace_period: 5s

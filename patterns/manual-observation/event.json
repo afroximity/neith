@@ -1,0 +1,12 @@
+{
+  "event_id": "ce011e12-3fe1-46a2-9684-2fbc72684b81",
+  "schema_version": 1,
+  "event_type": "observation.manual",
+  "created_at": "2026-09-22T09:00:00Z",
+  "source": "pattern.manual-observation",
+  "payload": {"message": "The local observation pipeline is ready. No physical device was used."},
+  "thread_id": null,
+  "privacy": "public",
+  "urgency": "normal",
+  "delivery_state": "pending"
+}

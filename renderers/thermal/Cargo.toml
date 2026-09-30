@@ -1,0 +1,7 @@
+[package]
+name = "neith-thermal"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+neith-contracts = { path = "../../contracts" }
+anyhow.workspace = true

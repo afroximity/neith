@@ -1,0 +1,19 @@
+[package]
+name = "neith-core"
+version.workspace = true
+edition.workspace = true
+[[bin]]
+name = "machinectl"
+path = "src/main.rs"
+[dependencies]
+neith-contracts = { path = "../contracts" }
+neith-thermal = { path = "../renderers/thermal" }
+neith-simulated-printer = { path = "../adapters/simulated-printer" }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+anyhow.workspace = true
+rusqlite = { version = "0.37", features = ["bundled"] }
+[dev-dependencies]
+tempfile = "3.23"

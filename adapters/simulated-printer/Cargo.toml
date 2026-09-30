@@ -1,0 +1,9 @@
+[package]
+name = "neith-simulated-printer"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+neith-contracts = { path = "../../contracts" }
+anyhow.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
