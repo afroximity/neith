@@ -1,10 +1,11 @@
 # Neith progress and next task
 
-Last updated: 2026-09-30.
+Last updated: 2026-10-06.
 
-**Current state:** M0 complete. No implementation task is active.
-**Next milestone:** M1, not started. Start only when the owner requests it.
-**Next task:** M1-01, inspect printer integration and record the transport decision.
+**Current state:** M1 active since 2026-10-06. Done: M1-01 transport ([ADR 002](decisions/002-m1-printer-transport.md)), M1-02 instrument model ([ADR 003](decisions/003-instrument-model.md)), M1-03 ESC/POS driver, M1-04 `usb-lp` + `tcp-raw` transports. First real print through Core succeeded. The attached printer has no Turkish code page, so it runs CP437 with a fallback for ğşıİĞŞ (owner accepted).
+**Next task:** M1-05, crash-safe at-most-once dispatch with dead letter and manual replay (required before unattended physical output).
+**Owner direction (2026-10-06):** support simple printers over USB and LAN through configurable driver × transport instruments; phones and other devices follow the same model later. The owner made the attached thermal printer available for test prints.
+**Host:** Docker Engine 29.1.3 + Compose 2.40 installed on the main Linux PC (Pop!_OS 24.04, x86_64) on 2026-10-06; `make check` passed natively there (12 tests, rustfmt, Clippy).
 
 This file is the handoff point for humans and agents. The [roadmap PDF](../retro_sentience_incremental_roadmap.pdf) is the scope and sequencing authority. [Verification](verification.md) records M0 evidence; [task log](task-log.md) records work history. The bootstrap prompt is the historical M0 assignment.
 
@@ -13,7 +14,7 @@ This file is the handoff point for humans and agents. The [roadmap PDF](../retro
 | Milestone | State | Outcome / completion gate |
 | --- | --- | --- |
 | M0 — Core and simulation | Complete | Rust workspace, Compose, durable events/queue/memory, fake provider, file simulator, inject/status/pause/resume, offline tests and restart deduplication |
-| M1 — One controlled physical printer | Next, not started | Same intent previews and prints once; printer integration, 58/80 mm rendering/encoding, bounded retry/dead letter/manual replay, hourly/daily physical limits, pause and crash/failure drills |
+| M1 — One controlled physical printer | Active since 2026-10-06 | Same intent previews and prints once; printer integration, 58/80 mm rendering/encoding, bounded retry/dead letter/manual replay, hourly/daily physical limits, pause and crash/failure drills |
 | M2 — First autonomous behaviors | Not started | Scheduler, quiet hours, communication budgets, novelty, three deterministic behaviors, episodic memory/retention, provider fallback, accelerated-week simulation |
 | M3 — Second printer and channel semantics | Not started | Operational/private routing, no private fallback leakage, capability/availability handling, correlation, unplug/replug behavior |
 | M4 — Hardware-free telephone lab | Not started | Local Asterisk/softphone, TTS/audio fixtures, call lifecycle, timeout/retry, simulated voicemail event; no telephone purchase |
@@ -35,15 +36,19 @@ One milestone is complete out of eight; this is **not** a time-based percentage.
 
 ## Next three technical tasks
 
-These are a queued plan, not work already performed. No later phase is authorized by this tracker alone.
+These are a queued plan, not work already performed. Physical output stays disabled until the owner explicitly authorizes it.
 
 | ID | State | Bounded assignment | Acceptance / dependency |
 | --- | --- | --- | --- |
-| M1-01 | Ready | Inspect the existing Rust printer implementation and the intended Linux/printer setup. Compare USB passthrough with a host gateway. Record an integration ADR and the smallest adapter plan. | Identify code location, printer model/protocol, existing capabilities and transport constraints from evidence. Preserve/reuse working code. If these facts are unavailable, document the exact missing input; do not invent a driver or claim hardware testing. No physical output during the spike. |
-| M1-02 | Blocked by M1-01 | Implement the selected printer's 58/80 mm preview profiles, wrapping and encoding with golden fixtures. | Transport/protocol and existing renderer capabilities identified; hardware-free fixtures validate widths, wrapping, encoding and unsupported-input behavior. |
-| M1-03 | Blocked by M1-01 and M1-02 | Integrate one real printer adapter behind explicit configuration, retaining the simulator and existing lifecycle contract. | Hardware-free success/failure contract tests and matching intent/preview; physical output remains disabled until explicitly authorized. |
+| M1-01 | Done 2026-10-06 | Printer transport spike. | [ADR 002](decisions/002-m1-printer-transport.md): XPrinter POS-80 (`1fc9:2016`, ESC/POS) via kernel `usblp` device passthrough; port the printatronics ESC/POS subset. |
+| M1-02 | Done 2026-10-06 | Instrument model: `Driver`/`Transport` traits, `ChannelClass` routing, payload = media type + preview + bytes, `config/instruments.toml` registry, `machinectl instruments`. | [ADR 003](decisions/003-instrument-model.md). Simulator is the default instrument; M0 fixture and behaviour unchanged. 17 tests, Clippy, `make check`, and two acceptance passes on native Linux. |
+| M1-03 | Done 2026-10-06 | `drivers/escpos`: 58/80 mm profiles, word wrap, centered header, feed/cut, CP857/CP437 with folding and `?` replacement; preview decoded from the sent bytes. | Golden `scenarios/fixtures/escpos-{80,58}mm.{bin,txt}` (Turkish sample) + 5 unit tests. CP1254 was added. On the XPrinter, indices 0–99 have no CP857 or WPC1254, and 48 columns were confirmed by a ruler print. The local config uses `cp437`/`0` with a Turkish ASCII fallback, verified by a confirmation print. |
+| M1-04 | Done 2026-10-06 | `transports/usb-lp` (status ioctl, non-blocking write with deadline) and `transports/tcp-raw` (connect/write timeouts, half-close); typed `DeviceError` codes in attempts and `last_error` in status; `compose.printer.yaml`; udev rule `deploy/udev/99-neith-printer.rules` installed on this host. | 29 tests (temp file, FIFO stall, `/dev/full`, loopback listener, refused, unresolved), Clippy, `make check`, two acceptance passes. Live: demo event printed once via container on `/dev/neith-printer-1`; reinjection deduplicated. LAN transport untested on hardware (no LAN printer). |
+| M1-05 | Ready | At-most-once dispatch: commit a `dispatching` record before device I/O; on restart, in-doubt jobs go to dead letter, not resend; `machinectl replay <id>` for an explicit reprint; bounded retry only for failures known to precede any byte (e.g. `device_missing`, `connection_refused`). | Kill-during-send test (simulated slow transport) shows no duplicate after restart; dead-letter visible in status; replay prints once. Needs a schema-2 migration with a restore note. |
 
-Completing these three tasks does **not** close M1. As slots become free, add the remaining roadmap work: physical-output budgets, bounded retry/dead letter/manual replay, and operator-authorized pause, disconnected/paper-out, crash/restart, and real-print acceptance drills. Keep no more than three technical tasks open at once.
+Remaining M1 work, added as slots free up: hourly/daily physical budgets, paper-out/offline status (`LPGETSTATUS`/`DLE EOT`), `machinectl demo printer`, and operator-authorized pause, disconnect, paper-out, crash/restart, and real-print drills.
+
+Optional later: custom glyphs (`ESC &`) or a raster text mode if full Turkish on this printer becomes important.
 
 ## Handoff procedure
 
@@ -63,6 +68,6 @@ Open a new task using this repository and paste:
 
 > Read AGENTS.md and docs/progress.md, then inspect the relevant roadmap milestone, code, and verification evidence. Continue an in-progress task; otherwise execute the first ready task. If no milestone is active, start the next incomplete milestone. State the task ID and plan, complete that one bounded task, run the relevant checks, and update docs/progress.md and docs/task-log.md with results, blockers, and the exact next action. Do not expand into later tasks or milestones, enable physical output, or commit/push without explicit authorization. Ask only when a missing fact prevents safe, compatible progress.
 
-This prompt currently selects **M1-01**, not the entire M1 implementation. To request a whole phase instead, replace “complete that one bounded task” with “complete only the selected milestone, stopping at its acceptance boundary”; physical-output authorization still needs to be explicit.
+This prompt currently selects **M1-05**, not the entire M1 implementation. To request a whole phase instead, replace “complete that one bounded task” with “complete only the selected milestone, stopping at its acceptance boundary”; physical-output authorization still needs to be explicit.
 
 Repository-held instructions and self-contained plans let a new agent continue without relying on another chat's memory; see [OpenAI's repository planning guidance](https://developers.openai.com/cookbook/articles/codex_exec_plans).

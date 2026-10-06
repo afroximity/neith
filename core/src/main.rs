@@ -1,15 +1,13 @@
 use anyhow::{bail, ensure, Result};
 use neith_contracts::Event;
-use neith_core::Core;
-use neith_simulated_printer::SimulatedPrinter;
-use neith_thermal::ThermalRenderer;
+use neith_core::{Core, Registry};
 use serde_json::json;
 use std::{env, io::Read, path::PathBuf, thread, time::Duration};
 fn run() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("help");
     if command == "help" {
-        println!("machinectl run | inject <json-file|-> | status | pause | resume | retry <event-id> | health");
+        println!("machinectl run | inject <json-file|-> | status | instruments | pause | resume | retry <event-id> | health");
         return Ok(());
     }
     let expected = if matches!(command, "inject" | "retry") {
@@ -19,11 +17,20 @@ fn run() -> Result<()> {
     };
     ensure!(args.len() == expected, "invalid command arguments");
     let db = PathBuf::from(env::var("NEITH_DB").unwrap_or_else(|_| "var/state/neith.db".into()));
-    let adapter = SimulatedPrinter {
-        output: env::var("NEITH_OUTPUT")
-            .unwrap_or_else(|_| "var/output".into())
-            .into(),
-    };
+    let output = PathBuf::from(env::var("NEITH_OUTPUT").unwrap_or_else(|_| "var/output".into()));
+    let config = PathBuf::from(
+        env::var("NEITH_INSTRUMENTS").unwrap_or_else(|_| "config/instruments.toml".into()),
+    );
+    let (registry, config_source) = Registry::load(&config, &output)?;
+    if command == "instruments" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &json!({"config": config_source, "instruments": registry.describe()})
+            )?
+        );
+        return Ok(());
+    }
     let provider = env::var("NEITH_PROVIDER").unwrap_or_else(|_| "disabled".into());
     ensure!(
         matches!(provider.as_str(), "disabled" | "fake"),
@@ -34,10 +41,10 @@ fn run() -> Result<()> {
         "run" => {
             println!(
                 "{}",
-                json!({"action":"started","schema_version":1,"provider":provider})
+                json!({"action":"started","schema_version":1,"provider":provider,"instrument_config":config_source})
             );
             loop {
-                core.tick(&ThermalRenderer, &adapter)?;
+                core.tick(&registry)?;
                 thread::sleep(Duration::from_millis(250));
             }
         }
@@ -53,7 +60,7 @@ fn run() -> Result<()> {
             // Parsing errors can contain submitted values. Never echo them to logs.
             let event: Event = serde_json::from_slice(&bytes)
                 .map_err(|_| anyhow::anyhow!("invalid event JSON"))?;
-            let inserted = core.inject(&event, &adapter, provider == "fake")?;
+            let inserted = core.inject(&event, &registry, provider == "fake")?;
             println!(
                 "{}",
                 json!({"action":"inject","event_id":event.event_id,"result":if inserted {"recorded"} else {"deduplicated"}})

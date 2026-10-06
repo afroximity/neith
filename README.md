@@ -4,11 +4,11 @@ Neith is a self-hosted ambient intelligence runtime: it records observations, de
 
 ## Progress and agent handoff
 
-Milestone 0 is complete. Track remaining phases and the next bounded task in [docs/progress.md](docs/progress.md). New agents should start with [AGENTS.md](AGENTS.md); the tracker contains a reusable continuation prompt. M1 has not started.
+Milestone 0 is complete; Milestone 1 (one physical printer) is active, with the transport decided in [ADR 002](docs/decisions/002-m1-printer-transport.md). Track remaining phases and the next bounded task in [docs/progress.md](docs/progress.md). New agents should start with [AGENTS.md](AGENTS.md); the tracker contains a reusable continuation prompt.
 
 ## Run on a Linux development computer
 
-Prerequisites: Docker Engine with Docker Compose v2 and a POSIX shell. `make` is optional. The initial build downloads public Rust/Debian images and Cargo packages; the running application has no network access or exposed ports. Bind mounts must be on a local filesystem that supports SQLite locking and atomic directory rename.
+Prerequisites: Docker Engine with Docker Compose v2 and a POSIX shell. `make` is optional. The initial build downloads public Rust/Debian images and Cargo packages; the running application publishes no ports; it has ordinary outbound network access on Compose's default bridge network (needed for LLM providers and LAN instruments). Bind mounts must be on a local filesystem that supports SQLite locking and atomic directory rename.
 
 From the repository root:
 
@@ -32,6 +32,17 @@ docker compose exec -T neith machinectl inject - < my-event.json
 
 `./scripts/init.sh` leaves an existing `.env` intact; `.env.example` documents the settings. If using a different host account, ensure `NEITH_UID`/`NEITH_GID` match the owner of `var/state` and `var/output`. Do not run the simulator as root to work around permissions.
 
+## Physical printers (M1, in progress)
+
+Instruments are configured in `config/instruments.toml` (copy `config/instruments.example.toml`). ESC/POS printers work over USB (`usb-lp`) or LAN (`tcp-raw`, port 9100). For USB, install `deploy/udev/99-neith-printer.rules` (edit the VID/PID/serial first) and start with the override:
+
+```sh
+docker compose -f compose.yaml -f compose.printer.yaml up -d --build --wait
+docker compose exec -T neith machinectl instruments
+```
+
+Receipts for devices say `submitted`: the printer accepted the bytes; paper output is not confirmed. Failures are recorded with a code (`device_missing`, `paper_out`, `connection_refused`, `write_timeout`, ...) in `machinectl status` and are not retried automatically. M1 does not yet have crash-safe dispatch or output budgets: do not leave a physical printer configured unattended.
+
 ## Operate and verify
 
 ```sh
@@ -51,7 +62,7 @@ python3 scripts/acceptance.py        # isolated Compose scenario, twice; require
 docker compose down
 ```
 
-Shortcuts: `make up`, `make sample`, `make status`, `make pause`, `make resume`, `make down`. `make test` runs tests in a container with networking disabled. With Rust 1.90 installed, equivalent checks are `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `cargo test --locked --workspace`.
+Shortcuts: `make up`, `make sample`, `make status`, `make pause`, `make resume`, `make down`. `make test` runs tests in a container with networking disabled, so tests never depend on the network. With Rust 1.90 installed, equivalent checks are `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `cargo test --locked --workspace`.
 
 Delivery failure is terminal until an operator repairs the output directory and explicitly requests a retry:
 
@@ -63,10 +74,11 @@ This changes only a failed event back to pending; it does not replay delivered o
 
 ## Milestone 0 boundaries
 
-- `contracts/`: schema-v1 events, observations, channel-neutral intents/requests, attempts, memory records, renderer and adapter contracts.
-- `core/`: SQLite migrations, deterministic policy, durable queue, worker, fake provider, `machinectl`.
-- `renderers/thermal/`: stable 32-column text preview, not a real printer encoding.
-- `adapters/simulated-printer/`: atomic file artifacts and acknowledgement sidecars.
+- `contracts/`: schema-v1 events, observations, channel-neutral intents/requests, attempts, memory records, `Driver`/`Transport` traits and channel classes.
+- `core/`: SQLite migrations, deterministic policy, durable queue, worker, fake provider, instrument registry/config, `machinectl`.
+- `drivers/text-preview/`: stable text preview (32 columns by default), not a real printer encoding.
+- `transports/file/`: simulator; atomic file artifacts and acknowledgement sidecars.
+- `config/instruments.example.toml`: instrument configuration; copy to `config/instruments.toml`. Without it, the simulator is the only instrument. `machinectl instruments` shows the active set ([ADR 003](docs/decisions/003-instrument-model.md)).
 - `patterns/manual-observation/`: one meaningful, manually triggered example.
 - `scenarios/fixtures/` and `core/tests/`: golden output and regression scenarios.
 

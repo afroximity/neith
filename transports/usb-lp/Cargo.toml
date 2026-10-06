@@ -1,7 +1,11 @@
 [package]
-name = "neith-thermal"
+name = "neith-usb-lp"
 version.workspace = true
 edition.workspace = true
 [dependencies]
 neith-contracts = { path = "../../contracts" }
 anyhow.workspace = true
+chrono.workspace = true
+libc = "0.2"
+[dev-dependencies]
+tempfile = "3.23"

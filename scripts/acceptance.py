@@ -25,7 +25,7 @@ def scenario(number):
         'user': f'{os.getuid()}:{os.getgid()}',
         'environment': {'NEITH_DB': '/state/neith.db', 'NEITH_OUTPUT': '/output', 'NEITH_PROVIDER': 'disabled'},
         'volumes': [f'{state}:/state', f'{output}:/output'],
-        'network_mode': 'none', 'read_only': True,
+        'read_only': True,
         'cap_drop': ['ALL'], 'security_opt': ['no-new-privileges:true'],
         'healthcheck': {'test': ['CMD', 'machinectl', 'health'], 'interval': '1s', 'timeout': '12s', 'retries': 15},
         'stop_grace_period': '1s'

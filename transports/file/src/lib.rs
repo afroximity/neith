@@ -7,7 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub struct SimulatedPrinter {
+/// Simulator transport: publishes each job as an atomic artifact directory.
+pub struct FileTransport {
     pub output: PathBuf,
 }
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -16,32 +17,27 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
     f.sync_all()?;
     Ok(())
 }
-impl InstrumentAdapter for SimulatedPrinter {
-    fn id(&self) -> &'static str {
-        "simulated-printer-1"
+/// Text payloads keep the M0 `print.txt` name; device bytes get `print.bin` plus a preview.
+fn artifact_files(payload: &RenderedPayload) -> Vec<(&'static str, &[u8])> {
+    if payload.media_type.starts_with("text/plain") {
+        vec![("print.txt", &payload.body)]
+    } else {
+        vec![
+            ("print.bin", &payload.body),
+            ("preview.txt", payload.preview.as_bytes()),
+        ]
     }
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            modality: "text",
-            persistent: true,
-            acknowledgement: true,
-            private_suitable: false,
-            max_bytes: 8192,
-        }
+}
+impl Transport for FileTransport {
+    fn kind(&self) -> &'static str {
+        "file"
     }
-    fn deliver(
-        &self,
-        request: &DeliveryRequest,
-        payload: &RenderedPayload,
-    ) -> Result<DeliveryReceipt> {
-        ensure!(
-            request.intent.privacy == Privacy::Public,
-            "private content is not supported"
-        );
-        ensure!(
-            payload.text.len() <= self.capabilities().max_bytes,
-            "payload too large"
-        );
+    fn max_bytes(&self) -> usize {
+        65536
+    }
+    fn send(&self, job: Job<'_>, payload: &RenderedPayload) -> Result<DeliveryReceipt> {
+        let request = job.request;
+        ensure!(payload.body.len() <= self.max_bytes(), "payload too large");
         fs::create_dir_all(&self.output)?;
         // Core serializes calls using a SQLite write transaction. A deterministic name
         // allows recovery if publication succeeded but the database commit did not.
@@ -50,6 +46,7 @@ impl InstrumentAdapter for SimulatedPrinter {
             request.created_at.format("%Y%m%dT%H%M%S%.3fZ"),
             request.delivery_id
         );
+        let files = artifact_files(payload);
         let dest = self.output.join(&name);
         if dest.exists() {
             let receipt: DeliveryReceipt =
@@ -57,14 +54,13 @@ impl InstrumentAdapter for SimulatedPrinter {
             ensure!(
                 receipt.event_id == request.event_id
                     && receipt.delivery_id == request.delivery_id
-                    && receipt.adapter_id == self.id()
-                    && receipt.result == "delivered",
+                    && receipt.adapter_id == job.instrument_id
+                    && receipt.result == AckLevel::Stored,
                 "receipt conflict"
             );
-            ensure!(
-                fs::read_to_string(dest.join("print.txt"))? == payload.text,
-                "artifact conflict"
-            );
+            for (file, bytes) in &files {
+                ensure!(fs::read(dest.join(file))? == *bytes, "artifact conflict");
+            }
             return Ok(receipt);
         }
         let staging = self.output.join(format!(".{name}.pending"));
@@ -73,15 +69,17 @@ impl InstrumentAdapter for SimulatedPrinter {
         }
         fs::create_dir(&staging)?;
         let started_at = Utc::now();
-        write_synced(&staging.join("print.txt"), payload.text.as_bytes())?;
+        for (file, bytes) in &files {
+            write_synced(&staging.join(file), bytes)?;
+        }
         let receipt = DeliveryReceipt {
             event_id: request.event_id,
             delivery_id: request.delivery_id,
-            adapter_id: self.id().into(),
+            adapter_id: job.instrument_id.into(),
             started_at,
             completed_at: Utc::now(),
-            result: "delivered".into(),
-            artifact: format!("{name}/print.txt"),
+            result: AckLevel::Stored,
+            artifact: Some(format!("{name}/{}", files[0].0)),
         };
         write_synced(
             &staging.join("receipt.json"),

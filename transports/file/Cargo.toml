@@ -1,5 +1,5 @@
 [package]
-name = "neith-simulated-printer"
+name = "neith-file-transport"
 version.workspace = true
 edition.workspace = true
 [dependencies]

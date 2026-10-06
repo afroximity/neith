@@ -1,5 +1,5 @@
 [workspace]
-members = ["contracts", "core", "renderers/thermal", "adapters/simulated-printer"]
+members = ["contracts", "core", "drivers/text-preview", "drivers/escpos", "transports/file", "transports/usb-lp", "transports/tcp-raw"]
 resolver = "2"
 
 [workspace.package]
@@ -12,3 +12,4 @@ serde_json = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1.18", features = ["serde", "v4"] }
 anyhow = "1.0"
+toml = "0.9"

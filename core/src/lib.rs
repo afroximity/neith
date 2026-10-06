@@ -5,27 +5,38 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
+pub mod instruments;
+pub use instruments::{Instrument, Registry};
+
 #[derive(Debug, PartialEq)]
 pub enum Decision {
-    Speak,
+    Speak(ChannelClass),
     Suppress(&'static str),
 }
+/// Decides whether to speak and on which semantic channel; never names a device.
 pub fn should_speak(event: &Event) -> Decision {
-    if event.privacy != Privacy::Public {
-        return Decision::Suppress("private_channel_unavailable");
-    }
     if event.event_type != "observation.manual" {
         return Decision::Suppress("unsupported_event_type");
     }
     if event.urgency == Urgency::Low {
         return Decision::Suppress("low_urgency");
     }
-    Decision::Speak
+    Decision::Speak(match event.privacy {
+        Privacy::Public => ChannelClass::PrintPublic,
+        Privacy::Private => ChannelClass::PrintPrivate,
+    })
 }
-pub fn select_instrument(adapter: &dyn InstrumentAdapter) -> Option<&'static str> {
-    let c = adapter.capabilities();
-    (c.modality == "text" && c.persistent && c.acknowledgement && c.max_bytes >= 8192)
-        .then(|| adapter.id())
+fn unavailable_reason(class: ChannelClass) -> &'static str {
+    match class {
+        ChannelClass::PrintPublic => "no_eligible_instrument",
+        ChannelClass::PrintPrivate => "private_channel_unavailable",
+    }
+}
+fn eligible_reason(class: ChannelClass) -> &'static str {
+    match class {
+        ChannelClass::PrintPublic => "eligible_public_observation",
+        ChannelClass::PrintPrivate => "eligible_private_observation",
+    }
 }
 /// A local test double, with no network client or model dependency.
 pub struct FakeProvider;
@@ -63,7 +74,7 @@ impl Core {
     pub fn inject(
         &mut self,
         event: &Event,
-        adapter: &dyn InstrumentAdapter,
+        registry: &Registry,
         fake_provider: bool,
     ) -> Result<bool> {
         event.validate()?;
@@ -87,9 +98,9 @@ impl Core {
         }
         let (state, decision, instrument, request) = match should_speak(event) {
             Decision::Suppress(reason) => ("suppressed", reason, None, None),
-            Decision::Speak => match select_instrument(adapter) {
-                None => ("suppressed", "no_eligible_instrument", None, None),
-                Some(id) => {
+            Decision::Speak(class) => match registry.route(class) {
+                None => ("suppressed", unavailable_reason(class), None, None),
+                Some(instrument) => {
                     let intent = if fake_provider {
                         FakeProvider.intent(&event.payload, event.privacy)
                     } else {
@@ -106,8 +117,8 @@ impl Core {
                     };
                     (
                         "pending",
-                        "eligible_public_observation",
-                        Some(id),
+                        eligible_reason(class),
+                        Some(instrument.id.as_str()),
                         Some(serde_json::to_string(&request)?),
                     )
                 }
@@ -127,11 +138,7 @@ impl Core {
         Ok(true)
     }
     /// One worker step. The write lock fences other workers and pause/resume.
-    pub fn tick(
-        &mut self,
-        renderer: &dyn Renderer,
-        adapter: &dyn InstrumentAdapter,
-    ) -> Result<bool> {
+    pub fn tick(&mut self, registry: &Registry) -> Result<bool> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -147,48 +154,44 @@ impl Core {
             tx.commit()?;
             return Ok(false);
         }
-        let row: Option<(String, String)> = tx
+        let row: Option<(String, String, String)> = tx
             .query_row(
-                "SELECT event_id,request FROM events WHERE state='pending' ORDER BY rowid LIMIT 1",
+                "SELECT event_id,request,instrument FROM events WHERE state='pending' ORDER BY rowid LIMIT 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((id, request)) = row else {
+        let Some((id, request, instrument_id)) = row else {
             tx.commit()?;
             return Ok(false);
         };
         let request: DeliveryRequest = serde_json::from_str(&request)?;
         let started_at = Utc::now();
-        let outcome = (|| -> Result<DeliveryReceipt> {
-            let payload = renderer.render(&request)?;
-            tx.execute(
-                "UPDATE events SET rendered=?1 WHERE event_id=?2",
-                params![serde_json::to_string(&payload)?, id],
-            )?;
-            let instrument: String = tx.query_row(
-                "SELECT instrument FROM events WHERE event_id=?1",
-                [&id],
-                |r| r.get(0),
-            )?;
-            ensure!(
-                instrument == adapter.id(),
-                "adapter does not match recorded decision"
-            );
-            adapter.deliver(&request, &payload)
-        })();
+        // The decision recorded at intake names the instrument; a config change that
+        // removes it fails the delivery rather than silently rerouting.
+        let outcome = match registry.get(&instrument_id) {
+            None => Err("instrument_unavailable"),
+            Some(instrument) => (|| -> Result<DeliveryReceipt> {
+                let payload = instrument.render(&request)?;
+                tx.execute(
+                    "UPDATE events SET rendered=?1 WHERE event_id=?2",
+                    params![serde_json::to_string(&payload)?, id],
+                )?;
+                instrument.deliver(&request, &payload)
+            })()
+            .map_err(|e| {
+                e.downcast_ref::<DeviceError>()
+                    .map_or("render_or_delivery_failed", |d| d.0)
+            }),
+        };
         let (state, receipt, error_code) = match outcome {
             Ok(receipt) => ("delivered", Some(serde_json::to_string(&receipt)?), None),
-            Err(_) => (
-                "failed",
-                None,
-                Some("render_or_delivery_failed".to_string()),
-            ),
+            Err(code) => ("failed", None, Some(code.to_string())),
         };
         let attempt = DeliveryAttempt {
             event_id: request.event_id,
             delivery_id: request.delivery_id,
-            adapter_id: adapter.id().into(),
+            adapter_id: instrument_id.clone(),
             started_at,
             completed_at: Utc::now(),
             result: state.into(),
@@ -238,8 +241,8 @@ impl Core {
                 .query_row("SELECT value FROM settings WHERE key='paused'", [], |r| {
                     r.get(0)
                 })?;
-        let mut stmt = self.conn.prepare("SELECT event_id,state,decision,instrument,(SELECT count(*) FROM attempts a WHERE a.event_id=e.event_id) FROM events e ORDER BY rowid")?;
-        let rows = stmt.query_map([], |r| Ok(json!({"event_id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,"decision":r.get::<_,String>(2)?,"instrument":r.get::<_,Option<String>>(3)?,"attempts":r.get::<_,i64>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut stmt = self.conn.prepare("SELECT event_id,state,decision,instrument,(SELECT count(*) FROM attempts a WHERE a.event_id=e.event_id),(SELECT json_extract(body,'$.error_code') FROM attempts a WHERE a.event_id=e.event_id ORDER BY id DESC LIMIT 1) FROM events e ORDER BY rowid")?;
+        let rows = stmt.query_map([], |r| Ok(json!({"event_id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,"decision":r.get::<_,String>(2)?,"instrument":r.get::<_,Option<String>>(3)?,"attempts":r.get::<_,i64>(4)?,"last_error":r.get::<_,Option<String>>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let memory: i64 = self
             .conn
             .query_row("SELECT count(*) FROM memory", [], |r| r.get(0))?;

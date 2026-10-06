@@ -1,0 +1,5 @@
+# Stable name for Neith's thermal printer (ADR 002). Adjust VID/PID/serial per printer:
+#   udevadm info -a -n /dev/usb/lp0 | grep -E 'idVendor|idProduct|serial'
+# Install: sudo cp deploy/udev/99-neith-printer.rules /etc/udev/rules.d/ &&
+#          sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=usbmisc
+SUBSYSTEM=="usbmisc", KERNEL=="lp*", ATTRS{idVendor}=="1fc9", ATTRS{idProduct}=="2016", ATTRS{serial}=="C53C026D3730", SYMLINK+="neith-printer-1", GROUP="lp", MODE="0660"

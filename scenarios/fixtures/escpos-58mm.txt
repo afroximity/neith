@@ -1,0 +1,8 @@
+      NEITH / OBSERVATION
+--------------------------------
+Neith yazıcıyı buldu. Günaydın;
+çay hazır, şimdi işe başlıyoruz.
+
+İkinci paragraf: "tırnak" - ve
+... karakterleri.
+--------------------------------

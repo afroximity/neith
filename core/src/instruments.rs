@@ -1,0 +1,290 @@
+//! Composition of configured instruments: one driver plus one transport per device.
+use anyhow::{bail, ensure, Context, Result};
+use neith_contracts::*;
+use neith_escpos::{Codepage, Cut, EscPos};
+use neith_file_transport::FileTransport;
+use neith_tcp_raw::TcpRaw;
+use neith_text_preview::TextPreview;
+use neith_usb_lp::UsbLp;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    #[serde(rename = "instrument", default)]
+    instruments: Vec<InstrumentConfig>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstrumentConfig {
+    id: String,
+    channel_class: ChannelClass,
+    driver: DriverConfig,
+    transport: TransportConfig,
+}
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+enum DriverConfig {
+    TextPreview {
+        #[serde(default = "default_columns")]
+        columns: usize,
+    },
+    Escpos(EscPosConfig),
+}
+fn default_columns() -> usize {
+    32
+}
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum CodepageConfig {
+    Cp437,
+    Cp857,
+    Cp1254,
+}
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum CutConfig {
+    Full,
+    Partial,
+    None,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EscPosConfig {
+    /// "80mm" (48 columns) or "58mm" (32 columns); `columns` overrides.
+    #[serde(default)]
+    paper: Option<String>,
+    #[serde(default)]
+    columns: Option<usize>,
+    codepage: CodepageConfig,
+    /// `ESC t` index for the code page on this printer model.
+    #[serde(default)]
+    codepage_index: Option<u8>,
+    #[serde(default)]
+    feed_lines: Option<u8>,
+    #[serde(default)]
+    cut: Option<CutConfig>,
+}
+impl EscPosConfig {
+    fn build(self) -> Result<EscPos> {
+        let paper = match self.paper.as_deref() {
+            None => None,
+            Some(p) => Some(EscPos::paper_columns(p).context("paper must be 58mm or 80mm")?),
+        };
+        let columns = self
+            .columns
+            .or(paper)
+            .context("escpos needs paper or columns")?;
+        ensure!((16..=80).contains(&columns), "columns must be 16..=80");
+        let codepage = match self.codepage {
+            CodepageConfig::Cp437 => Codepage::Cp437,
+            CodepageConfig::Cp857 => Codepage::Cp857,
+            CodepageConfig::Cp1254 => Codepage::Cp1254,
+        };
+        let mut d = EscPos::new(columns, codepage);
+        if let Some(i) = self.codepage_index {
+            d.codepage_index = i;
+        }
+        if let Some(f) = self.feed_lines {
+            ensure!(f <= 16, "feed_lines must be 0..=16");
+            d.feed_lines = f;
+        }
+        d.cut = match self.cut.unwrap_or(CutConfig::Partial) {
+            CutConfig::Full => Cut::Full,
+            CutConfig::Partial => Cut::Partial,
+            CutConfig::None => Cut::None,
+        };
+        Ok(d)
+    }
+}
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+enum TransportConfig {
+    /// Without `path`, the runtime output directory (`NEITH_OUTPUT`) is used.
+    File { path: Option<PathBuf> },
+    /// Kernel `usblp` node, e.g. `/dev/usb/lp0` or a udev symlink (ADR 002).
+    UsbLp {
+        path: PathBuf,
+        #[serde(default = "default_write_timeout_ms")]
+        write_timeout_ms: u64,
+    },
+    /// LAN printer over raw TCP (JetDirect).
+    TcpRaw {
+        host: String,
+        #[serde(default = "default_tcp_port")]
+        port: u16,
+        #[serde(default = "default_write_timeout_ms")]
+        write_timeout_ms: u64,
+    },
+}
+fn default_write_timeout_ms() -> u64 {
+    10_000
+}
+fn default_tcp_port() -> u16 {
+    9100
+}
+fn write_timeout(ms: u64) -> Result<Duration> {
+    // Core holds its SQLite transaction through `send`; keep device waits short.
+    ensure!(
+        (100..=30_000).contains(&ms),
+        "write_timeout_ms must be 100..=30000"
+    );
+    Ok(Duration::from_millis(ms))
+}
+
+pub struct Instrument {
+    pub id: String,
+    pub channel_class: ChannelClass,
+    driver: Box<dyn Driver>,
+    transport: Box<dyn Transport>,
+}
+impl Instrument {
+    pub fn new(
+        id: &str,
+        channel_class: ChannelClass,
+        driver: Box<dyn Driver>,
+        transport: Box<dyn Transport>,
+    ) -> Result<Self> {
+        ensure!(
+            !id.is_empty()
+                && id.len() <= 64
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+            "invalid instrument ID"
+        );
+        Ok(Self {
+            id: id.into(),
+            channel_class,
+            driver,
+            transport,
+        })
+    }
+    pub fn render(&self, request: &DeliveryRequest) -> Result<RenderedPayload> {
+        self.driver.render(request)
+    }
+    /// Enforces the channel's privacy class and size limit at the device boundary.
+    pub fn deliver(
+        &self,
+        request: &DeliveryRequest,
+        payload: &RenderedPayload,
+    ) -> Result<DeliveryReceipt> {
+        ensure!(
+            self.channel_class.accepts(request.intent.privacy),
+            "privacy class not accepted by this instrument"
+        );
+        ensure!(
+            payload.body.len() <= self.transport.max_bytes(),
+            "payload too large"
+        );
+        self.transport.send(
+            Job {
+                instrument_id: &self.id,
+                request,
+            },
+            payload,
+        )
+    }
+    fn describe(&self) -> Value {
+        json!({"id": self.id, "channel_class": self.channel_class.as_str(),
+               "driver": self.driver.kind(), "transport": self.transport.kind()})
+    }
+}
+
+pub struct Registry {
+    instruments: Vec<Instrument>,
+}
+impl Registry {
+    pub fn new(instruments: Vec<Instrument>) -> Result<Self> {
+        ensure!(!instruments.is_empty(), "no instruments configured");
+        for (i, a) in instruments.iter().enumerate() {
+            for b in &instruments[..i] {
+                ensure!(a.id != b.id, "duplicate instrument ID {}", a.id);
+                // Several instruments per class need a reviewed routing rule (M3).
+                ensure!(
+                    a.channel_class != b.channel_class,
+                    "more than one instrument for {}",
+                    a.channel_class.as_str()
+                );
+            }
+        }
+        Ok(Self { instruments })
+    }
+    /// The M0 default: one public text simulator writing to `output`.
+    pub fn simulator(output: &Path) -> Self {
+        Self {
+            instruments: vec![Instrument {
+                id: "simulated-printer-1".into(),
+                channel_class: ChannelClass::PrintPublic,
+                driver: Box::new(TextPreview::default()),
+                transport: Box::new(FileTransport {
+                    output: output.into(),
+                }),
+            }],
+        }
+    }
+    pub fn from_toml(text: &str, default_output: &Path) -> Result<Self> {
+        let config: Config = toml::from_str(text).context("invalid instrument config")?;
+        let mut instruments = Vec::new();
+        for c in config.instruments {
+            let driver: Box<dyn Driver> = match c.driver {
+                DriverConfig::TextPreview { columns } => {
+                    ensure!((16..=80).contains(&columns), "columns must be 16..=80");
+                    Box::new(TextPreview { columns })
+                }
+                DriverConfig::Escpos(c) => Box::new(c.build()?),
+            };
+            let transport: Box<dyn Transport> = match c.transport {
+                TransportConfig::File { path } => Box::new(FileTransport {
+                    output: path.unwrap_or_else(|| default_output.into()),
+                }),
+                TransportConfig::UsbLp {
+                    path,
+                    write_timeout_ms,
+                } => Box::new(UsbLp {
+                    path,
+                    write_timeout: write_timeout(write_timeout_ms)?,
+                }),
+                TransportConfig::TcpRaw {
+                    host,
+                    port,
+                    write_timeout_ms,
+                } => {
+                    ensure!(!host.is_empty() && port != 0, "tcp-raw needs host and port");
+                    Box::new(TcpRaw {
+                        host,
+                        port,
+                        connect_timeout: Duration::from_secs(3),
+                        write_timeout: write_timeout(write_timeout_ms)?,
+                    })
+                }
+            };
+            instruments.push(Instrument::new(&c.id, c.channel_class, driver, transport)?);
+        }
+        Self::new(instruments)
+    }
+    /// Loads `path` when it exists; otherwise the simulator default.
+    pub fn load(path: &Path, default_output: &Path) -> Result<(Self, &'static str)> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok((Self::from_toml(&text, default_output)?, "file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok((Self::simulator(default_output), "default"))
+            }
+            Err(e) => bail!("cannot read instrument config: {e}"),
+        }
+    }
+    pub fn route(&self, class: ChannelClass) -> Option<&Instrument> {
+        self.instruments.iter().find(|i| i.channel_class == class)
+    }
+    pub fn get(&self, id: &str) -> Option<&Instrument> {
+        self.instruments.iter().find(|i| i.id == id)
+    }
+    pub fn describe(&self) -> Value {
+        Value::Array(self.instruments.iter().map(Instrument::describe).collect())
+    }
+}

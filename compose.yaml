@@ -6,10 +6,11 @@ services:
       NEITH_DB: /state/neith.db
       NEITH_OUTPUT: /output
       NEITH_PROVIDER: "${NEITH_PROVIDER:-disabled}"
+      NEITH_INSTRUMENTS: /config/instruments.toml
     volumes:
       - ./var/state:/state
       - ./var/output:/output
-    network_mode: none
+      - ./config:/config:ro
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

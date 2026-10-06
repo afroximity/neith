@@ -1,0 +1,11 @@
+# Opt-in physical printer access (ADR 002). Use together with the base file:
+#   docker compose -f compose.yaml -f compose.printer.yaml up -d --wait
+# Requires deploy/udev/99-neith-printer.rules (or edit the device path), and an
+# instrument with transport { kind = "usb-lp", path = "/dev/neith-printer-1" }
+# in config/instruments.toml. LAN printers need no override.
+services:
+  neith:
+    devices:
+      - /dev/neith-printer-1:/dev/neith-printer-1
+    group_add:
+      - "${NEITH_LP_GID:-7}"

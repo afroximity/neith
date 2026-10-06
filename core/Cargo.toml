@@ -7,13 +7,17 @@ name = "machinectl"
 path = "src/main.rs"
 [dependencies]
 neith-contracts = { path = "../contracts" }
-neith-thermal = { path = "../renderers/thermal" }
-neith-simulated-printer = { path = "../adapters/simulated-printer" }
+neith-text-preview = { path = "../drivers/text-preview" }
+neith-escpos = { path = "../drivers/escpos" }
+neith-file-transport = { path = "../transports/file" }
+neith-usb-lp = { path = "../transports/usb-lp" }
+neith-tcp-raw = { path = "../transports/tcp-raw" }
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 anyhow.workspace = true
+toml.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
 [dev-dependencies]
 tempfile = "3.23"

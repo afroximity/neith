@@ -4,8 +4,8 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY contracts ./contracts
 COPY core ./core
-COPY adapters ./adapters
-COPY renderers ./renderers
+COPY drivers ./drivers
+COPY transports ./transports
 COPY patterns ./patterns
 COPY scenarios ./scenarios
 RUN cargo build --locked --release && cargo test --locked --workspace --no-run

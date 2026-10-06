@@ -10,11 +10,11 @@ For a manual observation, create a directory under `patterns/` with documented t
 
 A new event kind requiring different decision behavior is a policy change, not just a Pattern. Propose it with tests and normal review instead of changing unrelated lifecycle code.
 
-## Add an Instrument adapter
+## Add a driver or transport
 
-Create a crate under `adapters/` implementing `InstrumentAdapter`, and if necessary a renderer crate implementing `Renderer`. Declare factual capabilities and enforce privacy/size constraints at the boundary. Return a receipt with the existing event and delivery IDs. Add hardware-free tests for success, failure, retry, and duplicate prevention. Never report success merely because bytes were enqueued if the acknowledgement means something weaker.
+An instrument is a driver (content → device format, crate under `drivers/`, implements `Driver`) plus a transport (bytes → device, crate under `transports/`, implements `Transport`), selected by `kind` in `config/instruments.toml` ([ADR 003](docs/decisions/003-instrument-model.md)). Add the new `kind` to the config enums and factory in `core/src/instruments.rs`, with config-rejection tests. Every driver returns a preview of exactly what it sends. Privacy and size limits are enforced at the instrument boundary; transports must use short timeouts. Return a receipt with the existing event and delivery IDs. Add hardware-free tests for success, failure, retry, and duplicate prevention. Never report success merely because bytes were enqueued: use `AckLevel::Submitted` when the device only accepted bytes.
 
-Wire the implementation at the composition root, retaining the Core lifecycle. M0 deliberately wires only one instrument; selection of several instruments requires a reviewed routing change. A slow adapter also requires reviewing the current transaction-through-I/O strategy. Do not bury device commands in policy, contracts, or SQLite code. Physical enablement and new retry/budget behavior are separate owner-reviewed milestones.
+Retain the Core lifecycle. One instrument per channel class is allowed; selection among several requires a reviewed routing change (M3). A slow adapter also requires reviewing the current transaction-through-I/O strategy. Do not bury device commands in policy, contracts, or SQLite code. Physical enablement and new retry/budget behavior are separate owner-reviewed milestones.
 
 ## State and logs
 

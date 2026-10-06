@@ -1,4 +1,6 @@
-# Milestone 0 architecture
+# Architecture (M0 core, M1 instrument model)
+
+M1 replaced the single wired adapter with configured instruments; see [ADR 003](decisions/003-instrument-model.md). The rest of this document describes the M0 core, which is unchanged.
 
 One process runs the worker; the same `machinectl` executable opens the local database for operator commands. There is one Compose service, no exposed port, and no service bus. The Rust workspace keeps device code out of Core lifecycle logic.
 
@@ -8,8 +10,9 @@ manual Pattern JSON
   -> transaction: original Event + MemoryRecord + policy decision + DeliveryRequest
   -> durable pending queue (events table)
   -> worker / pause gate
-  -> ThermalRenderer -> RenderedPayload
-  -> InstrumentAdapter -> atomic print.txt + receipt.json
+  -> Registry: recorded instrument = Driver + Transport (config/instruments.toml)
+  -> Driver -> RenderedPayload (media type, preview, device bytes)
+  -> Transport -> device or atomic print.txt + receipt.json
   -> DeliveryAttempt + delivered/failed state + receipt
 ```
 
@@ -40,7 +43,7 @@ The simulator writes and fsyncs a staging directory, fsyncs text and receipt, at
 
 ## Operational boundaries
 
-Runtime is non-root, has a read-only image, no capabilities, no network, and two writable local bind directories. Only metadata enters structured JSON logs and `status`; JSON parse errors are sanitized to avoid echoing private payloads. Original private observations remain in SQLite. Protect the data directory and backups; no encryption or multiuser isolation is claimed.
+Runtime is non-root, has a read-only image, no capabilities, no published ports, and two writable local bind directories. Outbound networking is allowed (default bridge) for providers and LAN instruments; the build's test/lint steps stay offline. Only metadata enters structured JSON logs and `status`; JSON parse errors are sanitized to avoid echoing private payloads. Original private observations remain in SQLite. Protect the data directory and backups; no encryption or multiuser isolation is claimed.
 
 The worker updates a heartbeat each tick, including while paused. Health checks require a recent heartbeat; health does not imply the output destination is writable. A failed output path is surfaced through recorded failed delivery and status. Filesystem failures cannot erase an already committed input.
 

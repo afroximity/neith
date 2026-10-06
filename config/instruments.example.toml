@@ -1,0 +1,37 @@
+# Copy to config/instruments.toml (untracked) to configure instruments.
+# Without that file, Neith uses one public text simulator writing to NEITH_OUTPUT.
+#
+# Each instrument = one driver (content -> device format) + one transport
+# (bytes -> device). Core routes by channel_class, never by instrument ID.
+# At most one instrument per channel class until M3 routing exists.
+#
+# channel_class: print_public  (public content only)
+#                print_private (private content; never falls back to public)
+
+[[instrument]]
+id = "simulated-printer-1"
+channel_class = "print_public"
+driver = { kind = "text-preview", columns = 32 }
+transport = { kind = "file" }            # optional: path = "/output/other"
+
+# --- Physical printers (ESC/POS: most receipt/thermal printers) ---
+# driver: paper = "80mm" (48 cols) | "58mm" (32 cols), or columns = N;
+#         codepage = "cp857" | "cp1254" (Turkish) | "cp437"; codepage_index = ESC t number
+#         (clones differ, check with a probe print; the XPrinter POS-80 has no
+#         Turkish page at 0-99, so use cp437/0: üöçÜÖÇ print, ğşıİĞŞ fall back
+#         to gsiIGS); cut = "partial" | "full" | "none";
+#         feed_lines = 0..16 (default 4).
+#
+# USB (kernel usblp). Also start Compose with compose.printer.yaml:
+# [[instrument]]
+# id = "printer-1"
+# channel_class = "print_public"
+# driver = { kind = "escpos", paper = "80mm", codepage = "cp857" }
+# transport = { kind = "usb-lp", path = "/dev/neith-printer-1" }
+#
+# LAN (raw TCP / JetDirect):
+# [[instrument]]
+# id = "printer-2"
+# channel_class = "print_private"
+# driver = { kind = "escpos", paper = "58mm", codepage = "cp857" }
+# transport = { kind = "tcp-raw", host = "192.168.1.50", port = 9100 }
