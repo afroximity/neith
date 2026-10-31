@@ -28,7 +28,18 @@ Status: accepted 2026-10-31 (M1-05, owner-specified in [tasks/m1-05-crash-safe-d
 - No automatic duplicate after a crash: the worst case is a dead letter that an operator inspects and replays explicitly. Physical exactly-once is still not claimed; a dead letter may or may not have printed.
 - The LAN printer no longer queues jobs while it cannot print; such jobs wait as `pending` with a schedule and then fail with the pre-flight code.
 - Pause no longer waits for an in-flight send; it holds the next claim. A job already `dispatching` completes.
-- Still open in M1: per-instrument `delivery enable|disable` (M1-06), hourly/daily physical budgets, `LPGETSTATUS` pre-flight changes for USB, and the operator-present physical drills.
+- Still open in M1: per-instrument `delivery enable|disable` (M1-06), hourly/daily physical budgets, and the operator-present physical drills. The `LPGETSTATUS` pre-flight changes for USB landed with M1-08 (below).
+
+## Probe and USB pre-flight (M1-08, 2026-10-31)
+
+Spec: [tasks/m1-08-probe-and-drills.md](../tasks/m1-08-probe-and-drills.md). Drill runbook: [drills/m1-physical-drills.md](../drills/m1-physical-drills.md).
+
+- `Transport::probe() -> Result<DeviceStatus>` (`contracts`): `{ready, code, detail}`, read-only, no payload byte. Classified device failures are `Ok` with `ready: false` and a code from the same vocabulary as attempts; the default is `probe_unsupported`. `detail` holds raw status only, never content.
+- `tcp-raw`: same connect and `DLE EOT 1..4` exchange and decode as the pre-flight (shared code), also when `preflight = false`; the connection is then dropped without a payload or half-close. `detail = {bytes: "<hex of the bytes read>", flags: {offline, cover_open, paper_feed_button, stopped_by_paper_end, error_occurred, recoverable_error, autocutter_error, unrecoverable_error, auto_recoverable_error, error, paper_near_end, paper_out}}`; `flags` is null unless all four bytes were valid. Connect-stage failures have `detail: null`.
+- `usb-lp`: opens the node like `send` and reads `LPGETSTATUS`; `detail = {status, flags: {selected, paper_out, error}}`. A regular file or FIFO (tests) skips the ioctl: ready with `status: null`.
+- `file`: ready iff the output directory exists and `access(W_OK|X_OK)` succeeds; codes `output_missing`, `output_not_directory`, `output_not_writable`. Nothing is created, so a fresh simulator reports `output_missing` until its first delivery.
+- `machinectl probe <instrument-id>` prints `{"action":"probe","instrument","transport","ready","code","detail"}`, exits 0 even when not ready, errors on an unknown ID, and never opens the database, so it runs beside the worker and needs no schema.
+- **USB pre-flight hardening.** `decode_lp_status` (pure, first match wins): `LP_SELEC` (0x10) clear → `printer_offline`, `LP_NOPA` (0x20) → `paper_out`, `LP_PERRORP` (0x08) clear → `printer_error`. A character device whose `LPGETSTATUS` fails is now `status_invalid` before any write (previously the status check was skipped and the job written). Both codes were already in `PRE_BYTE_CODES`. Consequence: `/dev/full` in the tests now fails `status_invalid` instead of reaching the write (`write_failed` is no longer exercised by a unit test).
 
 ## Restore note
 

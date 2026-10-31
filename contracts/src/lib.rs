@@ -1,6 +1,8 @@
 use anyhow::{ensure, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+/// Re-exported so transports can build `DeviceStatus::detail` without their own dependency.
+pub use serde_json;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -181,11 +183,37 @@ impl std::fmt::Display for DeviceError {
     }
 }
 impl std::error::Error for DeviceError {}
+/// A read-only device status report from `Transport::probe`. `code` uses the same
+/// vocabulary as `DeviceError`; `detail` holds raw status bytes/bits, never content.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DeviceStatus {
+    pub ready: bool,
+    pub code: Option<&'static str>,
+    pub detail: serde_json::Value,
+}
+impl DeviceStatus {
+    /// `Ok(())` is ready, `Err(code)` is not ready.
+    pub fn new(check: std::result::Result<(), &'static str>, detail: serde_json::Value) -> Self {
+        Self {
+            ready: check.is_ok(),
+            code: check.err(),
+            detail,
+        }
+    }
+}
 /// Moves rendered bytes to a device. Knows nothing about message content.
 pub trait Transport: Send + Sync {
     fn kind(&self) -> &'static str;
     fn max_bytes(&self) -> usize;
     fn send(&self, job: Job<'_>, payload: &RenderedPayload) -> Result<DeliveryReceipt>;
+    /// Asks the device whether it could print now without sending a payload byte.
+    /// Classified device failures are `Ok` with `ready: false`.
+    fn probe(&self) -> Result<DeviceStatus> {
+        Ok(DeviceStatus::new(
+            Err("probe_unsupported"),
+            serde_json::Value::Null,
+        ))
+    }
 }
 
 mod hex_bytes {
@@ -262,6 +290,26 @@ mod tests {
             payload
         );
         assert!(serde_json::from_str::<RenderedPayload>(&json.replace("1b4000ff", "1b4")).is_err());
+    }
+    #[test]
+    fn probe_defaults_to_unsupported() {
+        struct Bare;
+        impl Transport for Bare {
+            fn kind(&self) -> &'static str {
+                "bare"
+            }
+            fn max_bytes(&self) -> usize {
+                0
+            }
+            fn send(&self, _: Job<'_>, _: &RenderedPayload) -> Result<DeliveryReceipt> {
+                anyhow::bail!("unused")
+            }
+        }
+        let s = Bare.probe().unwrap();
+        assert!(!s.ready);
+        assert_eq!(s.code, Some("probe_unsupported"));
+        assert!(s.detail.is_null());
+        assert!(DeviceStatus::new(Ok(()), serde_json::Value::Null).ready);
     }
     #[test]
     fn channel_classes_guard_privacy() {

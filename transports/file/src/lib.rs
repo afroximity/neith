@@ -90,4 +90,60 @@ impl Transport for FileTransport {
         File::open(&self.output)?.sync_all()?;
         Ok(receipt)
     }
+    /// Ready iff the output directory exists and this process may create entries in
+    /// it. Checked with `access(2)`; nothing is created.
+    fn probe(&self) -> Result<DeviceStatus> {
+        let dir = fs::metadata(&self.output).map(|m| m.is_dir());
+        let writable = dir.as_ref().is_ok_and(|d| *d) && {
+            use std::os::unix::ffi::OsStrExt;
+            std::ffi::CString::new(self.output.as_os_str().as_bytes()).is_ok_and(|c| {
+                // SAFETY: access only reads the NUL-terminated path we own.
+                unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+            })
+        };
+        let check = match dir {
+            Err(_) => Err("output_missing"),
+            Ok(false) => Err("output_not_directory"),
+            Ok(true) if !writable => Err("output_not_writable"),
+            Ok(true) => Ok(()),
+        };
+        Ok(DeviceStatus::new(
+            check,
+            serde_json::json!({"exists": dir.is_ok(), "writable": writable}),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_checks_the_output_directory_without_creating_it() {
+        let base = std::env::temp_dir().join(format!(
+            "neith-file-probe-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let t = FileTransport {
+            output: base.join("out"),
+        };
+        let s = t.probe().unwrap();
+        assert!(!s.ready);
+        assert_eq!(s.code, Some("output_missing"));
+        assert!(!base.exists());
+
+        fs::create_dir_all(&t.output).unwrap();
+        let s = t.probe().unwrap();
+        assert!(s.ready, "{s:?}");
+        assert_eq!(s.code, None);
+        assert_eq!(s.detail["writable"], true);
+        assert_eq!(fs::read_dir(&t.output).unwrap().count(), 0);
+
+        let file = base.join("file");
+        fs::write(&file, b"").unwrap();
+        let s = FileTransport { output: file }.probe().unwrap();
+        assert_eq!(s.code, Some("output_not_directory"));
+        fs::remove_dir_all(&base).unwrap();
+    }
 }
