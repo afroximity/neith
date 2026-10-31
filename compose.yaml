@@ -39,7 +39,7 @@ services:
     environment:
       NEITH_DB: /state/neith.db
       NEITH_OUTPUT: /output
-      NEITH_PROVIDER: "${NEITH_PROVIDER:-disabled}"
+      NEITH_PROVIDER: "${NEITH_PROVIDER:-}"
       NEITH_INSTRUMENTS: /config/instruments.toml
       NEITH_CONFIG: /config/neith.toml
     volumes:
