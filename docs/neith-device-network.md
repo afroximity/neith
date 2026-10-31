@@ -151,6 +151,17 @@ deploy/pbx-spike/call.sh
 docker compose --env-file .env -f deploy/pbx-spike/compose.yaml down
 ```
 
+`deploy/pbx-spike/say.sh "<Turkish text>"` renders a new file with espeak-ng inside the container and rings the phone with it (dialplan extension `say`, file name passed through the call file's `Set: NEITH_FILE=`). Verified by the owner on 2026-10-31: audio clear, and the Harel display showed **NEITH**, so the default caller-ID scheme (`P853=0`) works with this phone. Observed timings: ring to answer a few seconds; the HT802 re-registers within about 15 s after a PBX restart with `P32=1`.
+
+Facts for M4/M5 design:
+
+- PBX on the host network bound to `10.10.10.1` is confirmed as the workable layout (the HT802 cannot reach a bridge-networked container).
+- Asterisk's Ubuntu package reads sounds from `/usr/share/asterisk/sounds` (`astdatadir`), not `/var/lib/asterisk/sounds`; 8 kHz 16-bit mono WAV plays as `slin` without transcoding issues on PCMU.
+- Asterisk keeps PJSIP contacts in its in-memory astdb inside the container; a restart loses them until the phone re-registers, hence the 1-minute registration expiry. Persisting `/var/lib/asterisk/astdb.sqlite3` would avoid it.
+- Call files (`/var/spool/asterisk/outgoing`) are enough for one-shot outbound calls with caller ID and channel variables; AMI or ARI is only needed for interactive flows (M6).
+- espeak-ng's Turkish voice is intelligible on the line and already sounds "robotic"; it is an acceptable placeholder until the M4 TTS preset (Piper) is chosen by ear.
+- Harmless warnings in the log: `Unable to lookup 'pop-os'` (container hostname), PostgreSQL/TDS/phoneprov modules declining to load.
+
 M4 still owns the real design (TTS pipeline, call lifecycle, fixtures, tests); the spike only proves the hardware path and the HT802 parameter map.
 
 ## 10. Troubleshooting
