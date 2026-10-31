@@ -1,6 +1,6 @@
 use anyhow::{bail, ensure, Result};
 use neith_contracts::Event;
-use neith_core::{Core, Registry, RuntimeConfig, SCHEMA_VERSION};
+use neith_core::{weather::WeatherWorker, Core, Registry, RuntimeConfig, SCHEMA_VERSION};
 use serde_json::json;
 use std::{env, io::Read, path::PathBuf, thread, time::Duration};
 fn run() -> Result<()> {
@@ -9,6 +9,7 @@ fn run() -> Result<()> {
     if command == "help" {
         println!("machinectl run | inject <json-file|-> | status | instruments | probe <instrument-id> | pause | resume | retry <event-id> | replay <event-id> | explain <event-id> | delivery [enable|disable <instrument-id>] | audit [N] | health");
         println!("machinectl dashboard   (owner page on 0.0.0.0:8080; Compose publishes it on 127.0.0.1:8080 only)");
+        println!("machinectl provider usage [--since <hours>] | memory [--kind <kind>] [N]");
         println!("machinectl scenario run <file.yaml> [--preview] | scenario replay <name> | demo printer [--preview] [--wait <seconds>]");
         println!("  --preview renders without storing or sending and prints the message text (owner command; status and logs never show it)");
         return Ok(());
@@ -33,6 +34,8 @@ fn run() -> Result<()> {
         "scenario" | "demo" => (2..=5).contains(&args.len()),
         "delivery" => matches!(args.len(), 1 | 3),
         "audit" => matches!(args.len(), 1 | 2),
+        "provider" => matches!(args.len(), 2 | 4),
+        "memory" => (1..=4).contains(&args.len()),
         _ => args.len() == 1,
     };
     ensure!(arguments_ok, "invalid command arguments");
@@ -51,31 +54,38 @@ fn run() -> Result<()> {
         );
         return Ok(());
     }
-    let (runtime, runtime_source) = RuntimeConfig::load(&PathBuf::from(
+    let (mut runtime, runtime_source) = RuntimeConfig::load(&PathBuf::from(
         env::var("NEITH_CONFIG").unwrap_or_else(|_| "config/neith.toml".into()),
     ))?;
-    let provider = env::var("NEITH_PROVIDER").unwrap_or_else(|_| "disabled".into());
-    ensure!(
-        matches!(provider.as_str(), "disabled" | "fake"),
-        "provider must be disabled or fake"
-    );
+    // `NEITH_PROVIDER` (when non-empty) overrides `[provider] connector`.
+    runtime.override_connector(env::var("NEITH_PROVIDER").ok().as_deref())?;
+    let provider = runtime.provider.connector.clone();
     if matches!(command, "scenario" | "demo") {
         // Before `Core::open`: `--preview` must not create or touch the database.
         return neith_core::demo::command(&args, &registry, provider == "fake", &db, &runtime);
     }
     let schedule = runtime.describe();
+    let socket = runtime.provider.socket.clone();
+    let timezone = runtime.timezone.name().to_owned();
     let mut core = Core::open_with(&db, runtime)?;
     match command {
         "run" => {
+            let connector = neith_providers::build(&provider, &socket)
+                .map_err(|_| anyhow::anyhow!("unknown provider connector"))?;
+            // Coordinates are never logged; missing ones disable weather.
+            let mut weather = WeatherWorker::from_env(&db, &timezone)?;
             println!(
                 "{}",
                 json!({"action":"started","schema_version":SCHEMA_VERSION,"provider":provider,"instrument_config":config_source,
-                       "runtime_config":runtime_source,"schedule":schedule})
+                       "runtime_config":runtime_source,"schedule":schedule,"weather":weather.is_some()})
             );
             // Exactly one `run` worker per database: jobs left `dispatching` by a
             // dead worker become dead letters here, never automatic resends.
             core.recover()?;
             loop {
+                if let Some(result) = weather.as_mut().and_then(|w| w.poll(core.now())) {
+                    println!("{}", json!({"action":"weather","result":result}));
+                }
                 let scheduled = core.schedule(&registry)?;
                 if let Some(id) = scheduled.heartbeat {
                     println!(
@@ -83,14 +93,71 @@ fn run() -> Result<()> {
                         json!({"action":"heartbeat","event_id":id,"missed":scheduled.missed})
                     );
                 }
+                if let Some(counts) = &scheduled.retention {
+                    println!("{}", json!({"action":"retention","counts":counts}));
+                }
                 for (id, decision) in &scheduled.reevaluated {
                     println!(
                         "{}",
                         json!({"action":"policy_reevaluated","event_id":id,"decision":decision})
                     );
                 }
+                for (id, behaviour, decision) in &scheduled.behaviours {
+                    println!(
+                        "{}",
+                        json!({"action":"behaviour","behaviour":behaviour,"event_id":id,"decision":decision})
+                    );
+                }
+                // Provider calls run here, outside any transaction (ADR 008).
+                if let Some(c) = core.compose(&registry, connector.as_ref())? {
+                    println!(
+                        "{}",
+                        json!({"action":"compose","event_id":c.event_id,"behaviour":c.behaviour,
+                               "outcome":c.outcome,"provider_call":c.provider_call,"stored":c.stored})
+                    );
+                }
                 core.tick(&registry)?;
                 thread::sleep(Duration::from_millis(250));
+            }
+        }
+        "provider" => {
+            let since = match &args[1..] {
+                [usage] if usage == "usage" => None,
+                [usage, flag, hours] if usage == "usage" && flag == "--since" => Some(
+                    hours
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|h| (1..=87_600).contains(h))
+                        .ok_or_else(|| anyhow::anyhow!("--since needs 1..=87600 hours"))?,
+                ),
+                _ => bail!("usage: machinectl provider usage [--since <hours>]"),
+            };
+            for row in core.provider_usage(since)? {
+                println!("{row}");
+            }
+        }
+        "memory" => {
+            let (mut kind, mut n) = (None, 50);
+            let mut rest = args[1..].iter();
+            while let Some(arg) = rest.next() {
+                if arg == "--kind" && kind.is_none() {
+                    let k = rest
+                        .next()
+                        .filter(|k| matches!(k.as_str(), "spoken" | "suppressed" | "deferred"))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("--kind must be spoken, suppressed or deferred")
+                        })?;
+                    kind = Some(k.as_str());
+                } else {
+                    n = arg
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| (1..=10_000).contains(n))
+                        .ok_or_else(|| anyhow::anyhow!("memory count must be 1..=10000"))?;
+                }
+            }
+            for row in core.memory(kind, n)? {
+                println!("{row}");
             }
         }
         "inject" => {

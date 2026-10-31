@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated M0/M1-05/M1-06/M2-01/M2-02 acceptance, repeated twice. Keeps evidence under var/acceptance-* ."""
+"""Isolated M0/M1-05/M1-06/M2-01/M2-02/M2-03..07 acceptance, repeated twice. Keeps evidence under var/acceptance-* ."""
 import json
 import os
 from pathlib import Path
@@ -20,6 +20,8 @@ heartbeat_minutes = 1
 autonomous_per_day = 1000
 [novelty]
 window_hours = 0
+[behaviours]
+daily_summary = false
 """
 NOT_HEARTBEAT = "json_extract(body,'$.event_type') != 'heartbeat.tick'"
 
@@ -43,7 +45,7 @@ def scenario(number):
     config.write_text(json.dumps({'services': {'neith': {
         'image': IMAGE,
         'user': f'{os.getuid()}:{os.getgid()}',
-        'environment': {'NEITH_DB': '/state/neith.db', 'NEITH_OUTPUT': '/output', 'NEITH_PROVIDER': 'disabled',
+        'environment': {'NEITH_DB': '/state/neith.db', 'NEITH_OUTPUT': '/output', 'NEITH_PROVIDER': 'fake',
                         'NEITH_CONFIG': '/config/neith.toml'},
         'volumes': [f'{state}:/state', f'{output}:/output', f'{conf}:/config:ro'],
         'read_only': True,
@@ -129,7 +131,7 @@ def scenario(number):
         db.close()
         dc('up', '-d', '--wait', capture_output=True)
         started = dc('logs', '--no-color', capture_output=True).stdout
-        assert '"schema_version":4' in started and '"runtime_config":"file"' in started and '"dead_letter":1' in started
+        assert '"schema_version":5' in started and '"provider":"fake"' in started and '"runtime_config":"file"' in started and '"dead_letter":1' in started
         row = wait_state(in_doubt['event_id'], 'dead_letter')
         assert row['attempts'] == 2 and row['last_error'] == 'in_doubt'
         time.sleep(1)
@@ -191,11 +193,36 @@ def scenario(number):
             assert db.execute(f'select count(*) from events where {NOT_HEARTBEAT}').fetchone()[0] == 6
             assert db.execute('select count(*) from attempts').fetchone()[0] == 8
             assert db.execute('select count(*) from memory').fetchone()[0] == 6
-            assert db.execute("select count(*) from audit where action != 'heartbeat'").fetchone()[0] == 10
-            assert db.execute('pragma user_version').fetchone()[0] == 4
+            assert db.execute("select count(*) from audit where action not in ('heartbeat', 'retention')").fetchone()[0] == 10
+            assert db.execute("select count(*) from audit where action = 'retention'").fetchone()[0] >= 1
+            assert db.execute('pragma user_version').fetchone()[0] == 5
         db.close()
         assert len(list(output.glob('*/print.txt'))) == 6
         assert 'PRIVATE_SENTINEL' not in dc('logs', '--no-color', capture_output=True).stdout
+        # M2-03/M2-07: an owner message is worded by the provider (`fake`) in the
+        # compose step, printed once, and traced in provider_calls.
+        before = set(output.iterdir())
+        reply = dict(event, event_id=str(uuid.uuid4()), event_type='owner.message',
+                     payload={'message': 'REPLY_PROBE merhaba'})
+        assert inject(reply)['result'] == 'recorded'
+        assert wait_state(reply['event_id'], 'delivered')['attempts'] == 1
+        time.sleep(1)
+        new = set(output.iterdir()) - before
+        assert len(new) == 1
+        slip = (next(iter(new)) / 'print.txt').read_text().replace('\n', '')
+        assert 'Mesajın: REPLY_PROBE merhaba' in slip and 'owner_reply:' in slip, slip
+        usage = ctl_lines('provider', 'usage')
+        assert [u['calls'] for u in usage if u['action'] == 'provider_usage'] == [1]
+        assert usage[0]['connector'] == 'fake' and usage[0]['outcomes'] == {'ok': 1}
+        assert usage[-1]['action'] == 'provider_usage_total' and usage[-1]['calls'] == 1
+        chain = ctl('explain', reply['event_id'])
+        assert chain['behaviour'] == 'owner_reply' and chain['provider_calls'][0]['outcome'] == 'ok'
+        assert [e['kind'] for e in chain['episodes']] == ['spoken']
+        assert 'composed' in [a['action'] for a in chain['audit']]
+        assert ctl_lines('memory', '--kind', 'spoken', '3')
+        logs = dc('logs', '--no-color', capture_output=True).stdout
+        assert '"action":"compose"' in logs
+        assert 'REPLY_PROBE' not in json.dumps(evidence) + logs
         # M2-01/M2-02: strict policy with quiet hours around the current UTC time.
         now = time.gmtime()
         minute = now.tm_hour * 60 + now.tm_min
@@ -208,7 +235,7 @@ def scenario(number):
         (conf / 'neith.toml').write_text(
             f'[schedule]\ntimezone = "UTC"\nquiet_start = "{hm(minute - 60)}"\n'
             f'quiet_end = "{hm(minute + 120)}"\n[budget]\nautonomous_per_day = {spoken + 1}\n'
-            '[novelty]\nwindow_hours = 24\n')
+            '[novelty]\nwindow_hours = 24\n[behaviours]\ndaily_summary = false\n')
         dc('down', capture_output=True)
         dc('up', '-d', '--wait', capture_output=True)
         assert ctl('status')['schedule']['quiet_now'] is True
@@ -241,7 +268,7 @@ def scenario(number):
         assert ctl('explain', over['event_id'])['policy'][0]['checks'][-1]['passed'] is False
         leaked = json.dumps(evidence) + dc('logs', '--no-color', capture_output=True).stdout
         assert 'SENTINEL' not in leaked
-        print(f'Acceptance pass {number}: PASS (kill/recreate, queue, memory, pause, print, suppression, failure, retry, dedupe, dead letter, replay, delivery gate, audit, schema 4, quiet hours, urgent, novelty, communication budget, deferral, explain)')
+        print(f'Acceptance pass {number}: PASS (kill/recreate, queue, memory, pause, print, suppression, failure, retry, dedupe, dead letter, replay, delivery gate, audit, schema 5, owner reply via fake provider, provider usage, episodes, quiet hours, urgent, novelty, communication budget, deferral, explain)')
     finally:
         output.chmod(0o700)
         (root / 'transcript.json').write_text(json.dumps(evidence, indent=2))

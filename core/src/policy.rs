@@ -14,6 +14,30 @@ pub const OWNER_MESSAGE: &str = "owner.message";
 pub const HEARTBEAT: &str = "heartbeat.tick";
 /// `events.decision` of a `pending` row waiting for quiet hours to end.
 pub const DEFERRED: &str = "deferred_quiet_hours";
+/// Source of events the core's behaviours create (ADR 008). Behaviour event
+/// types from any other source are unsupported.
+pub const BEHAVIOUR_SOURCE: &str = "neith.behaviour";
+pub const DAILY_SUMMARY: &str = "behaviour.daily_summary";
+pub const PATTERN_NOTICE: &str = "behaviour.pattern_notice";
+
+/// Whether `event` was created by one of the core's behaviours.
+pub fn is_behaviour(event: &Event) -> bool {
+    event.source == BEHAVIOUR_SOURCE
+        && matches!(event.event_type.as_str(), DAILY_SUMMARY | PATTERN_NOTICE)
+}
+/// The behaviour that words `event` before delivery (`None`: the message is
+/// printed as given, the M0/M1 path).
+pub fn behaviour_of(event: &Event) -> Option<&'static str> {
+    if event.event_type == OWNER_MESSAGE {
+        Some("owner_reply")
+    } else if !is_behaviour(event) {
+        None
+    } else if event.event_type == DAILY_SUMMARY {
+        Some("daily_summary")
+    } else {
+        Some("pattern_notice")
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
@@ -90,10 +114,13 @@ pub fn evaluate(
         checks: Vec::new(),
     };
     let owner = event.event_type == OWNER_MESSAGE;
+    let behaviour = is_behaviour(event);
     // 1. Event type.
-    let allowed = matches!(event.event_type.as_str(), OBSERVATION | OWNER_MESSAGE);
+    let allowed = behaviour || matches!(event.event_type.as_str(), OBSERVATION | OWNER_MESSAGE);
     let detail = if event.event_type == HEARTBEAT {
         "heartbeat_never_speaks"
+    } else if behaviour {
+        "behaviour"
     } else if allowed {
         "allowed"
     } else {
@@ -131,7 +158,7 @@ pub fn evaluate(
         d.push("quiet_hours", true, format!("outside local={local}"));
     } else if event.urgency == Urgency::Urgent {
         d.push("quiet_hours", true, format!("urgent_passes local={local}"));
-    } else if owner {
+    } else if owner || behaviour {
         let until = config.quiet_ends_after(now);
         d.push(
             "quiet_hours",
@@ -151,6 +178,8 @@ pub fn evaluate(
     // 4. Novelty.
     if owner {
         d.push("novelty", true, "owner_bypass");
+    } else if behaviour {
+        d.push("novelty", true, "behaviour_cooldown");
     } else if config.novelty_window_hours == 0 {
         d.push("novelty", true, "disabled");
     } else if let Some(conn) = history {

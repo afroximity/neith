@@ -178,6 +178,11 @@ fn owner_message_at_night_is_deferred_until_quiet_hours_end() {
         s.reevaluated,
         vec![(msg.event_id.to_string(), "eligible_public_observation")]
     );
+    // Since M2-07 the reply is worded first (ADR 008); then it is claimed.
+    assert_eq!(env.row(&msg)["waiting"], "compose");
+    assert!(!env.core.tick(&env.registry).unwrap());
+    let fake = neith_providers::Fake::new();
+    assert!(env.core.compose(&env.registry, &fake).unwrap().is_some());
     assert!(env.core.tick(&env.registry).unwrap());
     assert_eq!(env.row(&msg)["state"], "delivered");
     assert_eq!(env.artifacts(), 1);
@@ -273,16 +278,20 @@ fn communication_budget_allows_three_per_local_day_and_owner_bypasses() {
         env.inject(&obs("o6"))["decision"],
         "eligible_public_observation"
     );
+    let fake = neith_providers::Fake::new();
+    assert!(env.core.compose(&env.registry, &fake).unwrap().is_some());
     while env.core.tick(&env.registry).unwrap() {}
     assert_eq!(env.artifacts(), 5);
 }
 
 #[test]
 fn heartbeat_fires_once_per_period_across_restarts_and_never_prints() {
-    let mut env = Env::new(
-        RuntimeConfig::default(),
-        local(0, 10, 0) + TimeDelta::seconds(10),
-    );
+    // The daily summary (a behaviour, not a heartbeat) is covered in behaviour.rs.
+    let no_summary = RuntimeConfig {
+        daily_summary_at: None,
+        ..Default::default()
+    };
+    let mut env = Env::new(no_summary, local(0, 10, 0) + TimeDelta::seconds(10));
     let registry = Registry::simulator(&env.dir.path().join("output"));
     // First call only schedules the next boundary.
     assert_eq!(env.core.schedule(&registry).unwrap().heartbeat, None);
@@ -352,6 +361,8 @@ fn heartbeat_fires_once_per_period_across_restarts_and_never_prints() {
     // heartbeat_minutes = 0 disables the heartbeat.
     let off = RuntimeConfig {
         heartbeat_minutes: 0,
+        daily_summary_at: None,
+        retention: None,
         ..Default::default()
     };
     let mut env = Env::new(off, local(0, 10, 0));
@@ -448,7 +459,7 @@ fn v3_database(path: &Path) -> Event {
 }
 
 #[test]
-fn schema_three_database_migrates_to_four_and_keeps_rows() {
+fn schema_three_database_migrates_to_current_and_keeps_rows() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("neith.db");
     let old = v3_database(&path);
@@ -475,7 +486,7 @@ fn schema_three_database_migrates_to_four_and_keeps_rows() {
             .unwrap(),
         SCHEMA_VERSION
     );
-    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(SCHEMA_VERSION, 5);
     assert_eq!(
         db.query_row("SELECT count(*) FROM fingerprints", [], |r| r
             .get::<_, i64>(0))
