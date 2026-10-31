@@ -121,6 +121,7 @@ Owner answer (2026-10-31): no spending cap yet, but every provider call must be 
 | Weather location | Home coordinates stored in the untracked `.env` as `NEITH_HOME_LAT` / `NEITH_HOME_LON`; never in the repo. |
 | Dashboard placement | Accepted as an M2 fourth deliverable (3.8). |
 | Priority | Reach the telephone PoC quickly, without skipping the printer milestone work. |
+| Device faults by phone | Owner idea (2026-10-31, during the paper-out drill): when the printer runs out of paper (or another instrument faults), Neith calls and says so. Fits M5: a fault on one instrument (`paper_out` from the pre-flight or `probe`) becomes an operational event routed to another channel (phone), under the night policy and a cooldown so one empty roll is one call. Needs a periodic `probe` health check, not only failed sends. |
 
 ## 5. Open questions for the owner
 
