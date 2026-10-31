@@ -117,11 +117,11 @@ Owner answer (2026-10-31): no spending cap yet, but every provider call must be 
 | Inputs | Self-triggered heartbeat that knows the day and the weather; owner messages from a local dashboard; nothing else until a behaviour needs it. |
 | Dashboard | Wanted: type a message, receive the answer as a print or a call. Narrow form of the roadmap's parked dashboard; proposed for M2 (3.8). |
 | Provider budget | No cap for now; trace tokens, cost and duration per call (3.10). |
+| ChatGPT plan | Plus (for the `codex` connector). The owner does not want plan tiers to matter to the design; connectors must work on any tier and only the trace shows what was used. |
+| Weather location | Home coordinates stored in the untracked `.env` as `NEITH_HOME_LAT` / `NEITH_HOME_LON`; never in the repo. |
+| Dashboard placement | Accepted as an M2 fourth deliverable (3.8). |
+| Priority | Reach the telephone PoC quickly, without skipping the printer milestone work. |
 
 ## 5. Open questions for the owner
 
-The four questions of the first draft (plan, Codex, inputs, budget) were answered on 2026-10-31 and are recorded in section 4. Still open:
-
-1. **Home location for the weather source** (city or coordinates; Open-Meteo needs latitude/longitude). Not stored in the repo; it goes in `.env` or the local config.
-2. **Which ChatGPT plan** backs the Codex CLI login (Plus or Pro)? It sets the usage ceiling the `codex` connector should expect.
-3. **Dashboard placement:** agree that it enters M2 as a fourth deliverable after the three behaviours, rather than becoming its own milestone?
+All questions so far were answered on 2026-10-31 and are recorded in section 4. The owner also asked for the fastest honest path to the telephone PoC without skipping printer work; the proposed milestone order is in `docs/progress.md`.
