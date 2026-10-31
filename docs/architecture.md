@@ -1,6 +1,6 @@
 # Architecture (M0 core, M1 instrument model)
 
-M1 replaced the single wired adapter with configured instruments; see [ADR 003](decisions/003-instrument-model.md). M1-05 split the worker step into two transactions with dead-letter recovery; see [ADR 004](decisions/004-crash-safe-dispatch.md) and "Dispatch" below. The rest of this document describes the M0 core.
+M1 replaced the single wired adapter with configured instruments; see [ADR 003](decisions/003-instrument-model.md). M1-05 split the worker step into two transactions with dead-letter recovery; see [ADR 004](decisions/004-crash-safe-dispatch.md) and "Dispatch" below. M1-06/M1-07 added the per-instrument delivery gate, rolling output budgets and the audit log; see [ADR 005](decisions/005-delivery-gate-and-budgets.md) and "Gate, budgets, audit" below. The rest of this document describes the M0 core.
 
 One process runs the worker; the same `machinectl` executable opens the local database for operator commands. There is one Compose service, no exposed port, and no service bus. The Rust workspace keeps device code out of Core lifecycle logic.
 
@@ -9,7 +9,7 @@ manual Pattern JSON
   -> Event validation
   -> transaction: original Event + MemoryRecord + policy decision + DeliveryRequest
   -> durable pending queue (events table)
-  -> worker / pause gate
+  -> worker / pause gate / per-instrument delivery gate / hourly+daily budget
   -> transaction A (claim): Registry instrument -> Driver -> RenderedPayload; state dispatching
   -> no transaction: Transport -> device (tcp-raw: DLE EOT pre-flight) or print.txt + receipt.json
   -> transaction B (complete): DeliveryAttempt + delivered / pending with retry / failed + receipt
@@ -27,12 +27,14 @@ The simulator produces UTF-8 text previews at 32 scalar columns, deliberately no
 
 ## State and failure semantics
 
-Schema version 2 is `core/migrations/001_initial.sql` followed by `002_dispatch.sql`, applied in order under a write transaction using `PRAGMA user_version` (foreign keys are switched off around the migration transaction for the table rebuild and checked with `foreign_key_check` before commit). Rollback journal mode (DELETE), foreign keys, a ten-second busy timeout, and FULL synchronous writes are enabled. A newer database is rejected.
+Schema version 3 is `core/migrations/001_initial.sql`, `002_dispatch.sql` and `003_gate_budget_audit.sql`, applied in order under a write transaction using `PRAGMA user_version` (foreign keys are switched off around the migration transaction for the table rebuild and checked with `foreign_key_check` before commit). Rollback journal mode (DELETE), foreign keys, a ten-second busy timeout, and FULL synchronous writes are enabled. A newer database is rejected.
 
 - `events`: immutable canonical serialized input, current lifecycle state, recorded reason, chosen instrument, request, rendered payload, successful receipt.
 - `memory`: one durable `MemoryRecord` per accepted witness, correlated by event ID.
 - `attempts`: one record per completed delivery call, including failures, timestamps, adapter and correlation IDs.
 - `settings`: durable pause flag and worker heartbeat used by the health command.
+- `instrument_settings` (schema 3): per-instrument `delivery_enabled` set by `machinectl delivery`.
+- `audit` (schema 3): operator actions and duplicate injections; IDs and machine codes only.
 
 Intake and memory are committed before a worker attempts I/O. Identical injection returns deduplicated; conflicting content under an existing ID fails. Suppression is terminal. No source event is lost on any failure.
 
@@ -50,6 +52,16 @@ Pause holds the next claim; a job already `dispatching` completes. Pause does no
 
 **Restore note (schema 2).** The first `machinectl run` after M1-05 rewrites `var/state/neith.db` to schema 2 and an older binary refuses it. Copy `var/state/neith.db` to `var/state/neith.db.schema1` before starting the new image; rollback = stop the stack, restore the copy, start the old image.
 
+**Restore note (schema 3).** Schema 3 only adds tables and an index, but an older binary refuses it. Copy `var/state/neith.db` to `var/state/neith.db.schema2` before the first run of the new image.
+
+### Gate, budgets, audit (M1-06/M1-07)
+
+`claim` checks, in order: pause (holds everything); then, per instrument with due work, the delivery gate (a stored `instrument_settings` row wins; without one, `file` instruments are enabled and physical instruments are disabled); then the instrument's budget. A held job stays `pending` with no attempt and no retry consumed; the worker claims the oldest due job of an instrument that is not held. Jobs for an instrument no longer in the registry are not held and fail as `instrument_unavailable`. Disabling an instrument does not abort a job already `dispatching`.
+
+Budgets are rolling windows of 3600 s and 86400 s over attempt `started_at`, per instrument (`limits` in the config; physical default 10/hour, 40/day; simulators unlimited unless configured). An attempt counts when bytes may have reached the device: `delivered`, `dead_letter`, or `failed` with a code outside `PRE_BYTE_CODES`. The slot frees (`next_slot_at`) when the attempt that keeps the window at its limit ages out. Replays and retries obey the same budget. The worker logs one `budget_wait` line when an instrument starts holding a job back (in-memory transition state, not once per tick). Core's clock can be offset for tests (`set_clock_offset`).
+
+`status` lists each instrument's gate and budget usage and gives every pending event a `waiting` reason: `paused`, `delivery_disabled`, `retry_backoff`, `budget_hour`, `budget_day`, or `null`. `audit` rows record `suppressed_duplicate`, `pause`/`resume`, `delivery_enabled`/`delivery_disabled`, `retry`, `replay` (detail: the new delivery ID) and `dead_letter` (detail: `in_doubt`); `machinectl audit [N]` prints the last N as JSON lines.
+
 The simulator writes and fsyncs a staging directory, fsyncs text and receipt, atomically renames the directory, and fsyncs the output parent. It returns an existing receipt only after matching IDs and content. A stale partial staging directory is recreated on retry. Only one worker sends a given job (the claim fences it); the adapter is not an independent multiwriter service. A committed directory without a committed database result is reused after restart. Corrupt/conflicting artifacts fail closed rather than printing again. A worker killed mid-send leaves the row `dispatching`, which becomes a dead letter at the next start; a replay uses a new delivery ID and so a new artifact directory.
 
 ## Operational boundaries
@@ -58,4 +70,4 @@ Runtime is non-root, has a read-only image, no capabilities, no published ports,
 
 The worker updates a heartbeat each tick, including while paused. Health checks require a recent heartbeat; health does not imply the output destination is writable. A failed output path is surfaced through recorded failed delivery and status. Filesystem failures cannot erase an already committed input.
 
-M0 had no hardware adapter, hardware retry policy, scheduler, rate limiting, quiet hours, LLM, phone, server deployment, or future-device packages. M1 adds the printer transports, bounded pre-byte retry and dead letters; rate limits and per-instrument enable remain open.
+M0 had no hardware adapter, hardware retry policy, scheduler, rate limiting, quiet hours, LLM, phone, server deployment, or future-device packages. M1 adds the printer transports, bounded pre-byte retry, dead letters, the per-instrument delivery gate and hourly/daily physical budgets.

@@ -1,21 +1,22 @@
 use anyhow::{bail, ensure, Result};
 use neith_contracts::Event;
-use neith_core::{Core, Registry};
+use neith_core::{Core, Registry, SCHEMA_VERSION};
 use serde_json::json;
 use std::{env, io::Read, path::PathBuf, thread, time::Duration};
 fn run() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("help");
     if command == "help" {
-        println!("machinectl run | inject <json-file|-> | status | instruments | pause | resume | retry <event-id> | replay <event-id> | health");
+        println!("machinectl run | inject <json-file|-> | status | instruments | pause | resume | retry <event-id> | replay <event-id> | delivery [enable|disable <instrument-id>] | audit [N] | health");
         return Ok(());
     }
-    let expected = if matches!(command, "inject" | "retry" | "replay") {
-        2
-    } else {
-        1
+    let arity_ok = match command {
+        "inject" | "retry" | "replay" => args.len() == 2,
+        "delivery" => matches!(args.len(), 1 | 3),
+        "audit" => matches!(args.len(), 1 | 2),
+        _ => args.len() == 1,
     };
-    ensure!(args.len() == expected, "invalid command arguments");
+    ensure!(arity_ok, "invalid command arguments");
     let db = PathBuf::from(env::var("NEITH_DB").unwrap_or_else(|_| "var/state/neith.db".into()));
     let output = PathBuf::from(env::var("NEITH_OUTPUT").unwrap_or_else(|_| "var/output".into()));
     let config = PathBuf::from(
@@ -41,7 +42,7 @@ fn run() -> Result<()> {
         "run" => {
             println!(
                 "{}",
-                json!({"action":"started","schema_version":2,"provider":provider,"instrument_config":config_source})
+                json!({"action":"started","schema_version":SCHEMA_VERSION,"provider":provider,"instrument_config":config_source})
             );
             // Exactly one `run` worker per database: jobs left `dispatching` by a
             // dead worker become dead letters here, never automatic resends.
@@ -69,7 +70,10 @@ fn run() -> Result<()> {
                 json!({"action":"inject","event_id":event.event_id,"result":if inserted {"recorded"} else {"deduplicated"}})
             );
         }
-        "status" => println!("{}", serde_json::to_string_pretty(&core.status()?)?),
+        "status" => println!(
+            "{}",
+            serde_json::to_string_pretty(&core.status(&registry)?)?
+        ),
         "pause" | "resume" => {
             core.pause(command == "pause")?;
             println!("{}", json!({"action":command}));
@@ -92,6 +96,40 @@ fn run() -> Result<()> {
                 None => json!({"action":"replay","queued":false}),
             };
             println!("{out}");
+        }
+        "delivery" if args.len() == 3 => {
+            let enabled = match args[1].as_str() {
+                "enable" => true,
+                "disable" => false,
+                _ => bail!("usage: machinectl delivery enable|disable <instrument-id>"),
+            };
+            core.set_delivery(&registry, &args[2], enabled)?;
+            let action = if enabled {
+                "delivery_enable"
+            } else {
+                "delivery_disable"
+            };
+            println!(
+                "{}",
+                json!({"action":action,"instrument":args[2],"delivery_enabled":enabled})
+            );
+        }
+        "delivery" => println!(
+            "{}",
+            json!({"action":"delivery","instruments":core.delivery(&registry)?})
+        ),
+        "audit" => {
+            let n = match args.get(1) {
+                None => 50,
+                Some(n) => n
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| (1..=10_000).contains(n))
+                    .ok_or_else(|| anyhow::anyhow!("audit count must be 1..=10000"))?,
+            };
+            for row in core.audit(n)? {
+                println!("{row}");
+            }
         }
         "health" => ensure!(core.healthy()?, "worker heartbeat stale"),
         _ => bail!("unknown command; run machinectl help"),

@@ -3,11 +3,15 @@ use chrono::{DateTime, Utc};
 use neith_contracts::*;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
-use std::{path::Path, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    time::Duration,
+};
 use uuid::Uuid;
 
 pub mod instruments;
-pub use instruments::{Instrument, Registry};
+pub use instruments::{Instrument, Limits, Registry};
 
 #[derive(Debug, PartialEq)]
 pub enum Decision {
@@ -91,6 +95,92 @@ enum Claimed {
     Ready(Claim),
 }
 
+/// Database schema written and accepted by this binary (`PRAGMA user_version`).
+pub const SCHEMA_VERSION: i64 = 3;
+const HOUR: i64 = 3_600;
+const DAY: i64 = 86_400;
+
+/// Appends one audit row. `detail` is a machine code or small JSON, never content.
+fn audit(
+    conn: &Connection,
+    at: DateTime<Utc>,
+    action: &str,
+    event_id: Option<&str>,
+    instrument: Option<&str>,
+    detail: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO audit(at,action,event_id,instrument,detail) VALUES (?1,?2,?3,?4,?5)",
+        params![at.to_rfc3339(), action, event_id, instrument, detail],
+    )?;
+    Ok(())
+}
+
+/// `(enabled, stored)`. A stored setting wins; otherwise simulators are enabled and
+/// physical instruments are disabled until the owner enables them (ADR 005).
+fn delivery_setting(conn: &Connection, instrument: &Instrument) -> Result<(bool, bool)> {
+    let stored: Option<bool> = conn
+        .query_row(
+            "SELECT delivery_enabled FROM instrument_settings WHERE instrument_id=?1",
+            [&instrument.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok((stored.unwrap_or(!instrument.physical()), stored.is_some()))
+}
+
+struct Budget {
+    used_hour: u32,
+    used_day: u32,
+    /// The binding window (`"hour"` or `"day"`) and the epoch second it frees up.
+    blocked: Option<(&'static str, i64)>,
+}
+
+/// Rolling-window usage of one instrument. An attempt counts when it may have put
+/// bytes on the device: delivered, dead letter (in doubt), or a failure whose code
+/// is not a known pre-byte code (ADR 005).
+fn budget(conn: &Connection, instrument: &Instrument, now: DateTime<Utc>) -> Result<Budget> {
+    let now_s = now.timestamp();
+    // Coarse text bound for the index range; the epoch comparison below is exact.
+    let floor = DateTime::from_timestamp(now_s - DAY - 1, 0)
+        .unwrap_or_default()
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string();
+    let pre_byte = PRE_BYTE_CODES
+        .iter()
+        .map(|c| format!("'{c}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT t FROM (SELECT CAST(strftime('%s',json_extract(body,'$.started_at')) AS INTEGER) AS t, \
+         json_extract(body,'$.result') AS res, json_extract(body,'$.error_code') AS code FROM attempts \
+         WHERE json_extract(body,'$.adapter_id')=?1 AND json_extract(body,'$.started_at')>=?2) \
+         WHERE t>?3 AND (res IN ('delivered','dead_letter') OR (res='failed' AND (code IS NULL OR code NOT IN ({pre_byte})))) \
+         ORDER BY t"
+    ))?;
+    let day: Vec<i64> = stmt
+        .query_map(params![instrument.id, floor, now_s - DAY], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let hour = &day[day.partition_point(|&t| t <= now_s - HOUR)..];
+    // The slot frees when the attempt that keeps the count at the limit ages out.
+    let slot = |times: &[i64], limit: u32, window: i64| {
+        let limit = limit as usize;
+        (times.len() >= limit).then(|| times[times.len() - limit] + window)
+    };
+    let blocked = instrument.limits().and_then(|l| {
+        let hour_slot = slot(hour, l.per_hour, HOUR);
+        match slot(&day, l.per_day, DAY) {
+            Some(d) => Some(("day", d.max(hour_slot.unwrap_or(d)))),
+            None => hour_slot.map(|h| ("hour", h)),
+        }
+    });
+    Ok(Budget {
+        used_hour: u32::try_from(hour.len())?,
+        used_day: u32::try_from(day.len())?,
+        blocked,
+    })
+}
+
 fn error_code(e: anyhow::Error) -> &'static str {
     e.downcast_ref::<DeviceError>()
         .map_or("render_or_delivery_failed", |d| d.0)
@@ -99,6 +189,11 @@ fn error_code(e: anyhow::Error) -> &'static str {
 pub struct Core {
     conn: Connection,
     retry_backoff: Vec<Duration>,
+    /// Added to `Utc::now()`; zero in production, moved by tests.
+    clock_offset: chrono::TimeDelta,
+    /// Instruments holding a due job back on budget, with the binding window; the
+    /// `budget_wait` line is logged only when an instrument enters this map.
+    budget_waits: HashMap<String, &'static str>,
 }
 impl Core {
     pub fn open(path: &Path) -> Result<Self> {
@@ -114,7 +209,10 @@ impl Core {
         )?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!((0..=2).contains(&version), "unsupported database schema");
+        ensure!(
+            (0..=SCHEMA_VERSION).contains(&version),
+            "unsupported database schema"
+        );
         if version < 1 {
             tx.execute_batch(include_str!("../migrations/001_initial.sql"))?;
         }
@@ -126,12 +224,24 @@ impl Core {
                 })?;
             ensure!(violations == 0, "foreign key check failed during migration");
         }
+        if version < 3 {
+            tx.execute_batch(include_str!("../migrations/003_gate_budget_audit.sql"))?;
+        }
         tx.commit()?;
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
         Ok(Self {
             conn,
             retry_backoff: vec![Duration::from_secs(15), Duration::from_secs(60)],
+            clock_offset: chrono::TimeDelta::zero(),
+            budget_waits: HashMap::new(),
         })
+    }
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now() + self.clock_offset
+    }
+    /// Shifts this Core's clock (budgets, schedules, heartbeat, audit); for tests.
+    pub fn set_clock_offset(&mut self, offset: chrono::TimeDelta) {
+        self.clock_offset = offset;
     }
     /// Delays before automatic attempts 2, 3, …; empty disables automatic retry.
     pub fn set_retry_backoff(&mut self, backoff: Vec<Duration>) {
@@ -160,6 +270,16 @@ impl Core {
                 old == body,
                 "event ID already exists with different content"
             );
+            let id = event.event_id.to_string();
+            audit(
+                &tx,
+                Utc::now() + self.clock_offset,
+                "suppressed_duplicate",
+                Some(&id),
+                None,
+                None,
+            )?;
+            tx.commit()?;
             return Ok(false);
         }
         let (state, decision, instrument, request) = match should_speak(event) {
@@ -245,7 +365,7 @@ impl Core {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = Utc::now();
+        let now = Utc::now() + self.clock_offset;
         tx.execute(
             "UPDATE settings SET value=?1 WHERE key='heartbeat'",
             [now.timestamp().to_string()],
@@ -258,14 +378,49 @@ impl Core {
             tx.commit()?;
             return Ok(Claimed::Idle);
         }
-        let row: Option<(String, String, String, u32)> = tx
-            .query_row(
-                "SELECT event_id,request,instrument,(SELECT count(*) FROM attempts a WHERE a.event_id=e.event_id) FROM events e \
-                 WHERE state='pending' AND (next_attempt_at IS NULL OR next_attempt_at<=?1) ORDER BY rowid LIMIT 1",
-                [now.timestamp()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
+        const DUE: &str = "state='pending' AND (next_attempt_at IS NULL OR next_attempt_at<=?1)";
+        // Instruments with due work that the gate or the budget holds back. Their
+        // jobs stay `pending` with no attempt; unknown instruments are not held and
+        // fail below as `instrument_unavailable`.
+        let waiting_for: Vec<String> = tx
+            .prepare(&format!(
+                "SELECT DISTINCT instrument FROM events WHERE {DUE}"
+            ))?
+            .query_map([now.timestamp()], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut held = HashSet::new();
+        let mut waits = HashMap::new();
+        for instrument in waiting_for.iter().filter_map(|id| registry.get(id)) {
+            if !delivery_setting(&tx, instrument)?.0 {
+                held.insert(instrument.id.clone());
+            } else if let Some((window, slot)) = budget(&tx, instrument, now)?.blocked {
+                held.insert(instrument.id.clone());
+                if self.budget_waits.get(&instrument.id) != Some(&window) {
+                    println!(
+                        "{}",
+                        json!({"action":"budget_wait","instrument":instrument.id,"window":window,"next_slot_at":slot})
+                    );
+                }
+                waits.insert(instrument.id.clone(), window);
+            }
+        }
+        self.budget_waits = waits;
+        let row: Option<(String, String, String, u32)> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT event_id,request,instrument,(SELECT count(*) FROM attempts a WHERE a.event_id=e.event_id) \
+                 FROM events e WHERE {DUE} ORDER BY rowid"
+            ))?;
+            let mut rows = stmt.query([now.timestamp()])?;
+            let mut found = None;
+            while let Some(r) = rows.next()? {
+                let instrument: String = r.get(2)?;
+                if !held.contains(&instrument) {
+                    found = Some((r.get(0)?, r.get(1)?, instrument, r.get(3)?));
+                    break;
+                }
+            }
+            found
+        };
         let Some((id, request, instrument_id, attempts)) = row else {
             tx.commit()?;
             return Ok(Claimed::Idle);
@@ -285,7 +440,7 @@ impl Core {
                     delivery_id: request.delivery_id,
                     adapter_id: instrument_id,
                     started_at: now,
-                    completed_at: Utc::now(),
+                    completed_at: Utc::now() + self.clock_offset,
                     result: "failed".into(),
                     error_code: Some(code.into()),
                 };
@@ -342,7 +497,7 @@ impl Core {
         if state.as_deref() != Some("dispatching") {
             return Ok(None);
         }
-        let now = Utc::now();
+        let now = Utc::now() + self.clock_offset;
         let (attempt_result, error_code) = match &outcome {
             Ok(_) => ("delivered", None),
             Err(code) => ("failed", Some(code.to_string())),
@@ -413,7 +568,7 @@ impl Core {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
-        let now = Utc::now();
+        let now = Utc::now() + self.clock_offset;
         for (id, request, instrument, started) in &rows {
             let request: DeliveryRequest = serde_json::from_str(request)?;
             let started_at = started
@@ -437,6 +592,14 @@ impl Core {
                 "UPDATE events SET state='dead_letter',dispatch_started=NULL WHERE event_id=?1",
                 [id],
             )?;
+            audit(
+                &tx,
+                now,
+                "dead_letter",
+                Some(id),
+                Some(instrument),
+                Some("in_doubt"),
+            )?;
         }
         tx.commit()?;
         if !rows.is_empty() {
@@ -445,18 +608,97 @@ impl Core {
         Ok(rows.len())
     }
     pub fn pause(&mut self, paused: bool) -> Result<()> {
-        self.conn.execute(
+        let now = self.now();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "UPDATE settings SET value=?1 WHERE key='paused'",
             [paused.to_string()],
         )?;
+        let action = if paused { "pause" } else { "resume" };
+        audit(&tx, now, action, None, None, None)?;
+        tx.commit()?;
         Ok(())
+    }
+    /// Enables or disables delivery to one configured instrument. Takes effect at
+    /// the next claim; a job already `dispatching` completes.
+    pub fn set_delivery(
+        &mut self,
+        registry: &Registry,
+        instrument_id: &str,
+        enabled: bool,
+    ) -> Result<()> {
+        ensure!(
+            registry.get(instrument_id).is_some(),
+            "unknown instrument ID"
+        );
+        let now = self.now();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO instrument_settings(instrument_id,delivery_enabled,updated_at) VALUES (?1,?2,?3) \
+             ON CONFLICT(instrument_id) DO UPDATE SET delivery_enabled=excluded.delivery_enabled,updated_at=excluded.updated_at",
+            params![instrument_id, enabled, now.to_rfc3339()],
+        )?;
+        let action = if enabled {
+            "delivery_enabled"
+        } else {
+            "delivery_disabled"
+        };
+        audit(&tx, now, action, None, Some(instrument_id), None)?;
+        tx.commit()?;
+        Ok(())
+    }
+    /// The effective delivery gate of every configured instrument.
+    pub fn delivery(&self, registry: &Registry) -> Result<Value> {
+        registry
+            .iter()
+            .map(|i| {
+                let (enabled, stored) = delivery_setting(&self.conn, i)?;
+                Ok(
+                    json!({"instrument":i.id,"physical":i.physical(),"delivery_enabled":enabled,
+                          "source":if stored {"setting"} else {"default"}}),
+                )
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Value::Array)
+    }
+    /// The last `n` audit rows, oldest first.
+    pub fn audit(&self, n: u32) -> Result<Vec<Value>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,at,action,event_id,instrument,detail FROM \
+             (SELECT * FROM audit ORDER BY id DESC LIMIT ?1) ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([n], |r| {
+                Ok(json!({"id":r.get::<_,i64>(0)?,"at":r.get::<_,String>(1)?,"action":r.get::<_,String>(2)?,
+                          "event_id":r.get::<_,Option<String>>(3)?,"instrument":r.get::<_,Option<String>>(4)?,
+                          "detail":r.get::<_,Option<String>>(5)?}))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
     /// `failed` → `pending` with the same delivery ID.
     pub fn retry(&mut self, id: &str) -> Result<bool> {
-        Ok(self.conn.execute(
-            "UPDATE events SET state='pending',next_attempt_at=NULL WHERE event_id=?1 AND state='failed'",
-            [id],
-        )? == 1)
+        let now = self.now();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let instrument: Option<Option<String>> = tx
+            .query_row(
+                "UPDATE events SET state='pending',next_attempt_at=NULL WHERE event_id=?1 AND state='failed' RETURNING instrument",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(instrument) = instrument else {
+            return Ok(false);
+        };
+        audit(&tx, now, "retry", Some(id), instrument.as_deref(), None)?;
+        tx.commit()?;
+        Ok(true)
     }
     /// An explicit resend from `failed`, `dead_letter` or `delivered` under a new
     /// delivery ID (so artifacts and receipts never collide with the earlier one).
@@ -465,14 +707,14 @@ impl Core {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let request: Option<String> = tx
+        let row: Option<(String, Option<String>)> = tx
             .query_row(
-                "SELECT request FROM events WHERE event_id=?1 AND state IN ('failed','dead_letter','delivered')",
+                "SELECT request,instrument FROM events WHERE event_id=?1 AND state IN ('failed','dead_letter','delivered')",
                 [id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some(request) = request else {
+        let Some((request, instrument)) = row else {
             return Ok(None);
         };
         let mut request: DeliveryRequest = serde_json::from_str(&request)?;
@@ -480,6 +722,14 @@ impl Core {
         tx.execute(
             "UPDATE events SET request=?1,receipt=NULL,state='pending',next_attempt_at=NULL,dispatch_started=NULL WHERE event_id=?2",
             params![serde_json::to_string(&request)?, id],
+        )?;
+        audit(
+            &tx,
+            Utc::now() + self.clock_offset,
+            "replay",
+            Some(id),
+            instrument.as_deref(),
+            Some(&request.delivery_id.to_string()),
         )?;
         tx.commit()?;
         Ok(Some(request.delivery_id))
@@ -497,21 +747,71 @@ impl Core {
             [],
             |r| r.get(0),
         )?;
-        let age = Utc::now().timestamp() - heartbeat.parse::<i64>()?;
+        let age = self.now().timestamp() - heartbeat.parse::<i64>()?;
         Ok((0..=10).contains(&age))
     }
     /// Redacted status: event payloads, rendered text and source are never returned.
-    pub fn status(&self) -> Result<Value> {
+    /// Pending rows carry `waiting`: why the worker is not sending them now.
+    pub fn status(&self, registry: &Registry) -> Result<Value> {
         let paused: String =
             self.conn
                 .query_row("SELECT value FROM settings WHERE key='paused'", [], |r| {
                     r.get(0)
                 })?;
+        let paused = paused == "true";
+        let now = self.now();
+        let mut instruments = Vec::new();
+        let mut held = HashMap::new();
+        for i in registry.iter() {
+            let (enabled, _) = delivery_setting(&self.conn, i)?;
+            let b = budget(&self.conn, i, now)?;
+            let limits = i.limits();
+            instruments.push(json!({"id":i.id,"physical":i.physical(),"delivery_enabled":enabled,
+                "budget":{"per_hour":limits.map(|l| l.per_hour),"per_day":limits.map(|l| l.per_day),
+                          "used_hour":b.used_hour,"used_day":b.used_day,"next_slot_at":b.blocked.map(|(_, s)| s)}}));
+            let reason = if !enabled {
+                Some("delivery_disabled")
+            } else {
+                b.blocked.map(|(w, _)| {
+                    if w == "day" {
+                        "budget_day"
+                    } else {
+                        "budget_hour"
+                    }
+                })
+            };
+            if let Some(reason) = reason {
+                held.insert(i.id.clone(), reason);
+            }
+        }
+        // Order: pause, the gate, a retry not yet due, then the budget.
+        let waiting = |state: &str, instrument: Option<&str>, next: Option<i64>| {
+            if state != "pending" {
+                return None;
+            }
+            if paused {
+                return Some("paused");
+            }
+            let gate = instrument.and_then(|i| held.get(i).copied());
+            if gate == Some("delivery_disabled") {
+                return gate;
+            }
+            if next.is_some_and(|t| t > now.timestamp()) {
+                return Some("retry_backoff");
+            }
+            gate
+        };
         let mut stmt = self.conn.prepare("SELECT event_id,state,decision,instrument,(SELECT count(*) FROM attempts a WHERE a.event_id=e.event_id),(SELECT json_extract(body,'$.error_code') FROM attempts a WHERE a.event_id=e.event_id ORDER BY id DESC LIMIT 1),next_attempt_at,dispatch_started FROM events e ORDER BY rowid")?;
-        let rows = stmt.query_map([], |r| Ok(json!({"event_id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,"decision":r.get::<_,String>(2)?,"instrument":r.get::<_,Option<String>>(3)?,"attempts":r.get::<_,i64>(4)?,"last_error":r.get::<_,Option<String>>(5)?,"next_attempt_at":r.get::<_,Option<i64>>(6)?,"dispatch_started":r.get::<_,Option<String>>(7)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows = stmt.query_map([], |r| {
+            let state = r.get::<_, String>(1)?;
+            let instrument = r.get::<_, Option<String>>(3)?;
+            let next = r.get::<_, Option<i64>>(6)?;
+            let waiting = waiting(&state, instrument.as_deref(), next);
+            Ok(json!({"event_id":r.get::<_,String>(0)?,"state":state,"decision":r.get::<_,String>(2)?,"instrument":instrument,"attempts":r.get::<_,i64>(4)?,"last_error":r.get::<_,Option<String>>(5)?,"next_attempt_at":next,"dispatch_started":r.get::<_,Option<String>>(7)?,"waiting":waiting}))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
         let memory: i64 = self
             .conn
             .query_row("SELECT count(*) FROM memory", [], |r| r.get(0))?;
-        Ok(json!({"paused":paused == "true","events":rows,"memory_records":memory}))
+        Ok(json!({"paused":paused,"instruments":instruments,"events":rows,"memory_records":memory}))
     }
 }
