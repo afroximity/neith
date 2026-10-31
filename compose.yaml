@@ -22,3 +22,27 @@ services:
       retries: 3
       start_period: 5s
     stop_grace_period: 5s
+  # Owner dashboard (M2-04): same image and state, published on the host's
+  # loopback only. It injects owner messages through Core and never dispatches;
+  # the `neith` worker prints. Open http://localhost:8080/.
+  dashboard:
+    build: .
+    command: [dashboard]
+    user: "${NEITH_UID:-1000}:${NEITH_GID:-1000}"
+    environment:
+      NEITH_DB: /state/neith.db
+      NEITH_OUTPUT: /output
+      NEITH_PROVIDER: "${NEITH_PROVIDER:-disabled}"
+      NEITH_INSTRUMENTS: /config/instruments.toml
+      NEITH_CONFIG: /config/neith.toml
+    volumes:
+      - ./var/state:/state
+      - ./var/output:/output:ro
+      - ./config:/config:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on: [neith]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 2s

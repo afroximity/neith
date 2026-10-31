@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 pub mod clock;
 pub mod config;
+pub mod dashboard;
 pub mod demo;
 pub mod instruments;
 pub mod policy;

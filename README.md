@@ -79,6 +79,21 @@ docker compose exec -T neith machinectl explain ce011e12-3fe1-46a2-9684-2fbc7268
 
 Before the first start of a build with schema 4, copy the database: `cp var/state/neith.db var/state/neith.db.schema3`.
 
+## Owner dashboard (M2-04)
+
+A small local page for writing to Neith. `docker compose up -d` (or `make up`) starts it as the `dashboard` service next to the worker, on the same image and state; open <http://localhost:8080/>.
+
+- Write a message, choose `Normal` or `Acil` (urgent) and the channel `Yazdır` (print; `Telefon` arrives with M5) and send. The page records an `owner.message` event (`source: owner`, public) through the same Core intake as `machinectl inject`; the `neith` worker prints it. Owner messages skip novelty and the communication budget, but quiet hours defer a normal message until they end (`Acil` passes).
+- Below the form: the last 20 owner messages with time, text, state, decision or waiting reason, attempts and a `neden?` link to the explain view (`/explain/<event-id>`, the `machinectl explain` chain without message text).
+- JSON: `GET /api/messages`, `POST /api/messages` (`{"message":"…","urgency":"normal|urgent","channel":"print"}`), `GET /api/status` (redacted status), `GET /api/explain/<event-id>`.
+- Reply wording comes from the `owner_reply` behaviour in the worker (M2-07); the page only shows state.
+- Access: published on `127.0.0.1:8080` only, no login. Requests whose `Host` is not `localhost:8080` or `127.0.0.1:8080` are refused (DNS rebinding), a POST needs the same-origin `Origin` header, bodies are limited to 4 KiB, and a `default-src 'self'` CSP blocks external and inline assets. The owner's text is shown on this page only; logs carry IDs and codes.
+
+```sh
+curl -s -X POST http://localhost:8080/api/messages -H 'Origin: http://localhost:8080' \
+  -H 'Content-Type: application/json' -d '{"message":"Merhaba","urgency":"normal","channel":"print"}'
+```
+
 ## Demo and scenarios
 
 ```sh
