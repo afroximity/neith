@@ -1,0 +1,11 @@
+[package]
+name = "neith-speech"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+neith-contracts = { path = "../../contracts" }
+anyhow.workspace = true
+serde_json.workspace = true
+[dev-dependencies]
+uuid.workspace = true
+chrono.workspace = true

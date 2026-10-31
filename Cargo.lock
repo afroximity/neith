@@ -507,7 +507,9 @@ dependencies = [
  "neith-escpos",
  "neith-file-transport",
  "neith-providers",
+ "neith-speech",
  "neith-tcp-raw",
+ "neith-telephony-transport",
  "neith-text-preview",
  "neith-usb-lp",
  "neith-weather",
@@ -552,12 +554,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "neith-speech"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "neith-contracts",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "neith-tcp-raw"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
  "neith-contracts",
+]
+
+[[package]]
+name = "neith-telephony-transport"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "neith-contracts",
+ "serde",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]

@@ -12,6 +12,8 @@ neith-escpos = { path = "../drivers/escpos" }
 neith-file-transport = { path = "../transports/file" }
 neith-usb-lp = { path = "../transports/usb-lp" }
 neith-tcp-raw = { path = "../transports/tcp-raw" }
+neith-speech = { path = "../drivers/speech" }
+neith-telephony-transport = { path = "../transports/telephony" }
 neith-providers = { path = "../providers" }
 neith-weather = { path = "../sources/weather" }
 serde.workspace = true

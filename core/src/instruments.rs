@@ -3,7 +3,9 @@ use anyhow::{bail, ensure, Context, Result};
 use neith_contracts::*;
 use neith_escpos::{Codepage, Cut, EscPos};
 use neith_file_transport::FileTransport;
+use neith_speech::Speech;
 use neith_tcp_raw::TcpRaw;
+use neith_telephony_transport::Telephony;
 use neith_text_preview::TextPreview;
 use neith_usb_lp::UsbLp;
 use serde::Deserialize;
@@ -28,6 +30,15 @@ struct InstrumentConfig {
     transport: TransportConfig,
     #[serde(default)]
     limits: Option<LimitsConfig>,
+    #[serde(default)]
+    retry: Option<RetryConfig>,
+}
+/// `retry = { backoff_s = [300, 900] }`: delays before automatic attempts 2, 3, …
+/// of this instrument, overriding Core's 15/60 s (ADR 010).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetryConfig {
+    backoff_s: Vec<u64>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +58,11 @@ impl Limits {
     pub const PHYSICAL_DEFAULT: Limits = Limits {
         per_hour: 10,
         per_day: 40,
+    };
+    /// Default for call instruments (ADR 010): calls interrupt more than paper.
+    pub const CALL_DEFAULT: Limits = Limits {
+        per_hour: 3,
+        per_day: 10,
     };
     pub fn new(per_hour: u32, per_day: u32) -> Result<Self> {
         ensure!(
@@ -68,7 +84,38 @@ enum DriverConfig {
         columns: usize,
     },
     Escpos(EscPosConfig),
+    /// Spoken call (`CallIntent` JSON) for the `telephony` transport (ADR 010).
+    Speech {
+        #[serde(default = "default_preset")]
+        preset: String,
+        #[serde(default = "default_pre_silence_ms")]
+        pre_silence_ms: u32,
+        #[serde(default = "default_ring_timeout_s")]
+        ring_timeout_s: u32,
+        #[serde(default = "default_max_call_s")]
+        max_call_s: u32,
+    },
 }
+fn default_preset() -> String {
+    "robot-1".into()
+}
+fn default_pre_silence_ms() -> u32 {
+    1200
+}
+fn default_ring_timeout_s() -> u32 {
+    30
+}
+fn default_max_call_s() -> u32 {
+    90
+}
+fn default_telephony_socket() -> PathBuf {
+    PathBuf::from("/run/neith/telephony.sock")
+}
+fn default_caller_id() -> String {
+    "NEITH".into()
+}
+/// Retry delays of call instruments without a `retry` entry: calls need minutes.
+pub const CALL_RETRY_BACKOFF_S: [u64; 2] = [300, 900];
 fn default_columns() -> usize {
     32
 }
@@ -159,6 +206,14 @@ enum TransportConfig {
         #[serde(default = "default_status_timeout_ms")]
         status_timeout_ms: u64,
     },
+    /// Host telephony daemon over its Unix socket (ADR 009/010).
+    Telephony {
+        endpoint: String,
+        #[serde(default = "default_telephony_socket")]
+        socket: PathBuf,
+        #[serde(default = "default_caller_id")]
+        caller_id: String,
+    },
 }
 fn default_preflight() -> bool {
     true
@@ -194,6 +249,7 @@ pub struct Instrument {
     driver: Box<dyn Driver>,
     transport: Box<dyn Transport>,
     limits: Option<Limits>,
+    retry_backoff: Option<Vec<Duration>>,
 }
 impl Instrument {
     pub fn new(
@@ -216,7 +272,30 @@ impl Instrument {
             driver,
             transport,
             limits: None,
+            retry_backoff: None,
         })
+    }
+    /// Overrides Core's automatic retry delays for this instrument.
+    pub fn with_retry_backoff(mut self, backoff: Vec<Duration>) -> Self {
+        self.retry_backoff = Some(backoff);
+        self
+    }
+    /// This instrument's retry delays; `None` means Core's default. Call
+    /// instruments default to 300 s and 900 s.
+    pub fn retry_backoff(&self) -> Option<Vec<Duration>> {
+        self.retry_backoff.clone().or_else(|| {
+            self.is_call().then(|| {
+                CALL_RETRY_BACKOFF_S
+                    .iter()
+                    .map(|s| Duration::from_secs(*s))
+                    .collect()
+            })
+        })
+    }
+    /// Whether this instrument places calls; call jobs run on their own worker
+    /// lane so a long call never holds printer jobs back (ADR 010).
+    pub fn is_call(&self) -> bool {
+        self.channel_class == ChannelClass::Call
     }
     /// Sets an explicit budget (otherwise physical instruments get the default).
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -229,8 +308,13 @@ impl Instrument {
     }
     /// The effective budget; `None` means unlimited (simulators by default).
     pub fn limits(&self) -> Option<Limits> {
-        self.limits
-            .or_else(|| self.physical().then_some(Limits::PHYSICAL_DEFAULT))
+        self.limits.or_else(|| {
+            self.physical().then_some(if self.is_call() {
+                Limits::CALL_DEFAULT
+            } else {
+                Limits::PHYSICAL_DEFAULT
+            })
+        })
     }
     pub fn render(&self, request: &DeliveryRequest) -> Result<RenderedPayload> {
         self.driver.render(request)
@@ -272,9 +356,12 @@ impl Instrument {
         let limits = self
             .limits()
             .map(|l| json!({"per_hour": l.per_hour, "per_day": l.per_day}));
+        let retry = self
+            .retry_backoff()
+            .map(|b| b.iter().map(Duration::as_secs).collect::<Vec<_>>());
         json!({"id": self.id, "channel_class": self.channel_class.as_str(),
                "driver": self.driver.kind(), "transport": self.transport.kind(),
-               "physical": self.physical(), "limits": limits})
+               "physical": self.physical(), "limits": limits, "retry_backoff_s": retry})
     }
 }
 
@@ -288,8 +375,10 @@ impl Registry {
             for b in &instruments[..i] {
                 ensure!(a.id != b.id, "duplicate instrument ID {}", a.id);
                 // Several instruments per class need a reviewed routing rule (M3).
+                // Calls are the exception (ADR 010): policy routes to the first
+                // call instrument, `machinectl call` names one explicitly.
                 ensure!(
-                    a.channel_class != b.channel_class,
+                    a.channel_class != b.channel_class || a.is_call(),
                     "more than one instrument for {}",
                     a.channel_class.as_str()
                 );
@@ -308,19 +397,43 @@ impl Registry {
                     output: output.into(),
                 }),
                 limits: None,
+                retry_backoff: None,
             }],
+        }
+    }
+    /// No instruments; for recording internal events that never route.
+    pub(crate) fn empty() -> Self {
+        Self {
+            instruments: Vec::new(),
         }
     }
     pub fn from_toml(text: &str, default_output: &Path) -> Result<Self> {
         let config: Config = toml::from_str(text).context("invalid instrument config")?;
         let mut instruments = Vec::new();
         for c in config.instruments {
+            let call = c.channel_class == ChannelClass::Call;
+            ensure!(
+                call == matches!(c.driver, DriverConfig::Speech { .. })
+                    && call == matches!(c.transport, TransportConfig::Telephony { .. }),
+                "channel_class call needs driver speech and transport telephony (and only it)"
+            );
             let driver: Box<dyn Driver> = match c.driver {
                 DriverConfig::TextPreview { columns } => {
                     ensure!((16..=80).contains(&columns), "columns must be 16..=80");
                     Box::new(TextPreview { columns })
                 }
                 DriverConfig::Escpos(c) => Box::new(c.build()?),
+                DriverConfig::Speech {
+                    preset,
+                    pre_silence_ms,
+                    ring_timeout_s,
+                    max_call_s,
+                } => Box::new(Speech::new(
+                    &preset,
+                    pre_silence_ms,
+                    ring_timeout_s,
+                    max_call_s,
+                )?),
             };
             let transport: Box<dyn Transport> = match c.transport {
                 TransportConfig::File { path } => Box::new(FileTransport {
@@ -350,10 +463,23 @@ impl Registry {
                         status_timeout: status_timeout(status_timeout_ms)?,
                     })
                 }
+                TransportConfig::Telephony {
+                    endpoint,
+                    socket,
+                    caller_id,
+                } => Box::new(Telephony::new(socket, &endpoint, &caller_id)?),
             };
             let mut instrument = Instrument::new(&c.id, c.channel_class, driver, transport)?;
             if let Some(l) = c.limits {
                 instrument = instrument.with_limits(Limits::new(l.per_hour, l.per_day)?);
+            }
+            if let Some(r) = c.retry {
+                ensure!(
+                    r.backoff_s.len() <= 5 && r.backoff_s.iter().all(|s| (1..=86_400).contains(s)),
+                    "retry.backoff_s must hold at most 5 delays of 1..=86400 s"
+                );
+                instrument = instrument
+                    .with_retry_backoff(r.backoff_s.into_iter().map(Duration::from_secs).collect());
             }
             instruments.push(instrument);
         }

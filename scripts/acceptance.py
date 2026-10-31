@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Isolated M0/M1-05/M1-06/M2-01/M2-02/M2-03..08 acceptance, repeated twice. Keeps evidence under var/acceptance-* ."""
+"""Isolated M0/M1-05/M1-06/M2-01/M2-02/M2-03..08/M4 acceptance, repeated twice. Keeps evidence under var/acceptance-* ."""
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
+import threading
 import time
 import uuid
 
@@ -24,6 +26,69 @@ window_hours = 0
 daily_summary = false
 """
 NOT_HEARTBEAT = "json_extract(body,'$.event_type') != 'heartbeat.tick'"
+# M4: the simulator plus the softphone call instrument, against the fake
+# telephony daemon below (socket /run/neith/telephony.sock in the container).
+CALL_INSTRUMENTS = """[[instrument]]
+id = "simulated-printer-1"
+channel_class = "print_public"
+driver = { kind = "text-preview", columns = 32 }
+transport = { kind = "file" }
+
+[[instrument]]
+id = "lab-1"
+channel_class = "call"
+driver = { kind = "speech", preset = "robot-1", pre_silence_ms = 1200, ring_timeout_s = 5, max_call_s = 20 }
+transport = { kind = "telephony", endpoint = "lab-1" }
+retry = { backoff_s = [1] }
+"""
+
+class FakeTelephony:
+    """Host-side stand-in for `neith-telephony` (ADR 009/010 protocol): one NDJSON
+    request per connection. Text containing NOANSWER rings out; anything else is
+    answered. Never places a call."""
+    def __init__(self, directory):
+        self.requests = []
+        self.path = directory / 'telephony.sock'
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        # Bind by relative name: the absolute host path can exceed sun_path.
+        cwd = os.getcwd()
+        os.chdir(directory)
+        try:
+            self.sock.bind('telephony.sock')
+        finally:
+            os.chdir(cwd)
+        self.path.chmod(0o600)
+        self.sock.listen(8)
+        threading.Thread(target=self.serve, daemon=True).start()
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                data = b''
+                while not data.endswith(b'\n'):
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                try:
+                    request = json.loads(data)
+                except ValueError:
+                    continue
+                self.requests.append(request)
+                if request.get('op') == 'health':
+                    response = {'ok': True, 'registered': {'lab-1': True, 'ht802-1': False}, 'engine': 'fake'}
+                else:
+                    answered = 'NOANSWER' not in request.get('text', '')
+                    response = {'id': request.get('id'), 'outcome': 'answered' if answered else 'no_answer',
+                                'ring_ms': 1000, 'talk_ms': 3000 if answered else 0, 'audio_sha256': '0' * 64,
+                                'audio_ms': 2500, 'error': None}
+                conn.sendall((json.dumps(response) + '\n').encode())
+    def close(self):
+        self.sock.close()
+        self.path.unlink(missing_ok=True)
 
 ROOT = Path(__file__).resolve().parents[1]
 # Override when several checkouts run acceptance at once, so each tests its own build.
@@ -40,14 +105,17 @@ def scenario(number):
     output.mkdir(mode=0o700)
     conf = root / 'config'
     conf.mkdir(mode=0o700)
+    run_dir = root / 'run'
+    run_dir.mkdir(mode=0o700)
+    telephony = None
     (conf / 'neith.toml').write_text(RELAXED)
     config = root / 'compose.json'
     config.write_text(json.dumps({'services': {'neith': {
         'image': IMAGE,
         'user': f'{os.getuid()}:{os.getgid()}',
         'environment': {'NEITH_DB': '/state/neith.db', 'NEITH_OUTPUT': '/output', 'NEITH_PROVIDER': 'fake',
-                        'NEITH_CONFIG': '/config/neith.toml'},
-        'volumes': [f'{state}:/state', f'{output}:/output', f'{conf}:/config:ro'],
+                        'NEITH_CONFIG': '/config/neith.toml', 'NEITH_INSTRUMENTS': '/config/instruments.toml'},
+        'volumes': [f'{state}:/state', f'{output}:/output', f'{conf}:/config:ro', f'{run_dir}:/run/neith'],
         'read_only': True,
         'cap_drop': ['ALL'], 'security_opt': ['no-new-privileges:true'],
         'healthcheck': {'test': ['CMD', 'machinectl', 'health'], 'interval': '1s', 'timeout': '12s', 'retries': 15},
@@ -296,9 +364,50 @@ def scenario(number):
         with sqlite3.connect(state / 'neith.db') as db:
             assert db.execute(f'select count(*) from events where {NOT_HEARTBEAT}').fetchone()[0] == rows_before
         db.close()
-        print(f'Acceptance pass {number}: PASS (kill/recreate, queue, memory, pause, print, suppression, failure, retry, dedupe, dead letter, replay, delivery gate, audit, schema 5, owner reply via fake provider, provider usage, episodes, quiet hours, urgent, novelty, communication budget, deferral, explain, simulated week: 4 exit criteria)')
+        # M4/M5: the call channel against a fake telephony daemon on the host
+        # (no Asterisk, no phone). Quiet hours are still active from the block above.
+        telephony = FakeTelephony(run_dir)
+        (conf / 'instruments.toml').write_text(CALL_INSTRUMENTS)
+        dc('down', capture_output=True)
+        dc('up', '-d', '--wait', capture_output=True)
+        assert ctl('status')['schedule']['quiet_now'] is True
+        probe = ctl('probe', 'lab-1')
+        assert probe['ready'] is True and probe['transport'] == 'telephony' and probe['detail']['registered'] is True
+        lab = [i for i in ctl('status')['instruments'] if i['id'] == 'lab-1'][0]
+        assert lab['physical'] is True and lab['delivery_enabled'] is False
+        assert lab['budget']['per_hour'] == 3 and lab['budget']['per_day'] == 10
+        assert ctl('delivery', 'enable', 'lab-1')['delivery_enabled'] is True
+        before = set(output.iterdir())
+        quiet_call = ctl_lines('call', 'lab-1', 'CALL_SENTINEL sessiz')
+        assert quiet_call[0]['decision'] == 'quiet_hours_call' and quiet_call[0]['state'] == 'suppressed'
+        answered = ctl_lines('call', 'lab-1', 'CALL_SENTINEL merhaba', '--urgent', '--wait', '30')
+        assert answered[0]['decision'] == 'eligible_owner_call'
+        result = answered[1]
+        assert result['action'] == 'call_result' and result['state'] == 'delivered', result
+        assert result['ack'] == 'answered' and result['attempts'] == 1 and result['call']['talk_ms'] == 3000
+        unanswered = ctl_lines('call', 'lab-1', 'CALL_SENTINEL NOANSWER', '--urgent', '--wait', '40')
+        result = unanswered[1]
+        assert result['state'] == 'failed' and result['attempts'] == 2 and result['last_error'] == 'call_no_answer', result
+        voicemail = ctl('explain', result['voicemail_event'])
+        assert voicemail['event']['event_type'] == 'telephone.unanswered'
+        assert voicemail['event']['thread_id'] == result['event_id']
+        assert voicemail['state'] == 'suppressed' and voicemail['decision'] == 'telephone_unanswered'
+        assert [e['kind'] for e in voicemail['episodes']] == ['suppressed'] and voicemail['attempts'] == []
+        assert 'telephone_unanswered' in [a['action'] for a in ctl('explain', result['event_id'])['audit']]
+        calls = [r for r in telephony.requests if 'op' not in r]
+        assert len(calls) == 3 and all(r['endpoint'] == 'lab-1' and r['caller_id'] == 'NEITH' for r in calls)
+        assert calls[0]['delivery_id'] == answered[1]['event_id'] and calls[0]['ring_timeout_s'] == 5
+        lab = [i for i in ctl('status')['instruments'] if i['id'] == 'lab-1'][0]
+        assert lab['budget']['used_hour'] == 1
+        assert set(output.iterdir()) == before
+        logs = dc('logs', '--no-color', capture_output=True).stdout
+        assert '"action":"telephone_unanswered"' in logs
+        assert 'CALL_SENTINEL' not in json.dumps(evidence) + logs
+        print(f'Acceptance pass {number}: PASS (kill/recreate, queue, memory, pause, print, suppression, failure, retry, dedupe, dead letter, replay, delivery gate, audit, schema 5, owner reply via fake provider, provider usage, episodes, quiet hours, urgent, novelty, communication budget, deferral, explain, simulated week: 4 exit criteria, call probe, quiet-hours call, answered call, unanswered call -> retry -> voicemail event)')
     finally:
         output.chmod(0o700)
+        if telephony:
+            telephony.close()
         (root / 'transcript.json').write_text(json.dumps(evidence, indent=2))
         dc('down', capture_output=True)
         print(f'Evidence: {root.relative_to(ROOT)}')

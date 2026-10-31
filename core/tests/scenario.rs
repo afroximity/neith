@@ -843,6 +843,7 @@ fn schema_one_database_migrates_to_the_current_schema() {
             completed_at: chrono::Utc::now(),
             result: AckLevel::Stored,
             artifact: Some("x".into()),
+            detail: None,
         };
         let attempt = DeliveryAttempt {
             event_id: e.event_id,

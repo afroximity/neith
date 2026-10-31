@@ -173,7 +173,7 @@ pub(crate) fn retention_pass(
     let settled = "redacted_at IS NULL AND state NOT IN ('pending','dispatching')";
     let owner = ids(
         format!(
-            "SELECT event_id FROM events WHERE {settled} AND json_extract(body,'$.event_type')='owner.message' AND {RECORDED}<?1"
+            "SELECT event_id FROM events WHERE {settled} AND json_extract(body,'$.event_type') IN ('owner.message','owner.call') AND {RECORDED}<?1"
         ),
         now_s - i64::from(r.owner_text_days) * DAY,
     )?;
@@ -182,7 +182,7 @@ pub(crate) fn retention_pass(
     }
     let other = ids(
         format!(
-            "SELECT event_id FROM events WHERE {settled} AND json_extract(body,'$.event_type') NOT IN ('owner.message','heartbeat.tick') AND {RECORDED}<?1"
+            "SELECT event_id FROM events WHERE {settled} AND json_extract(body,'$.event_type') NOT IN ('owner.message','owner.call','heartbeat.tick') AND {RECORDED}<?1"
         ),
         now_s - i64::from(r.events_days) * DAY,
     )?;

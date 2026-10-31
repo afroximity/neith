@@ -11,6 +11,7 @@ use std::{
 use uuid::Uuid;
 
 pub mod behaviour;
+pub mod call;
 pub mod clock;
 pub mod config;
 pub mod dashboard;
@@ -30,12 +31,14 @@ fn unavailable_reason(class: ChannelClass) -> &'static str {
     match class {
         ChannelClass::PrintPublic => "no_eligible_instrument",
         ChannelClass::PrintPrivate => "private_channel_unavailable",
+        ChannelClass::Call => "no_call_instrument",
     }
 }
 fn eligible_reason(class: ChannelClass) -> &'static str {
     match class {
         ChannelClass::PrintPublic => "eligible_public_observation",
         ChannelClass::PrintPrivate => "eligible_private_observation",
+        ChannelClass::Call => "eligible_owner_call",
     }
 }
 /// Where a policy decision leaves an event row.
@@ -71,7 +74,7 @@ impl Routed {
                     policy::fingerprint(event),
                     event.event_id.to_string(),
                     class.as_str(),
-                    event.event_type != policy::OWNER_MESSAGE,
+                    !policy::is_owner(event),
                     self.policy.at.timestamp()
                 ],
             )?;
@@ -80,11 +83,14 @@ impl Routed {
     }
 }
 /// Routes a `Speak` verdict to an instrument and appends the `route` check.
+/// `target` names the instrument of an explicit call (`machinectl call`); it
+/// must serve the verdict's channel class.
 fn routed(
     event: &Event,
     mut policy: PolicyDecision,
     registry: &Registry,
     fake_provider: bool,
+    target: Option<&str>,
 ) -> Result<Routed> {
     let (mut state, mut instrument, mut request, mut next_attempt_at, mut spoken) =
         ("suppressed", None, None, None, None);
@@ -97,7 +103,12 @@ fn routed(
             policy::DEFERRED
         }
         Verdict::Speak { channel_class } => {
-            let target = registry.route(channel_class);
+            let target = match target {
+                Some(id) => registry
+                    .get(id)
+                    .filter(|i| i.channel_class == channel_class),
+                None => registry.route(channel_class),
+            };
             let detail = target.map_or(unavailable_reason(channel_class), |i| i.id.as_str());
             policy.checks.push(Check {
                 name: "route",
@@ -146,9 +157,10 @@ fn record_event(
     event: &Event,
     registry: &Registry,
     fake_provider: bool,
+    target: Option<&str>,
 ) -> Result<Routed> {
     let decision = policy::evaluate(event, config, now, Some(conn))?;
-    let outcome = routed(event, decision, registry, fake_provider)?;
+    let outcome = routed(event, decision, registry, fake_provider, target)?;
     conn.execute(
         "INSERT INTO events(event_id,body,state,decision,instrument,request,next_attempt_at,policy,behaviour,recorded_at) \
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
@@ -209,7 +221,34 @@ pub const PRE_BYTE_CODES: &[&str] = &[
     "cover_open",
     "status_timeout",
     "status_invalid",
+    // telephony: nothing was heard (ADR 010)
+    call_codes::NO_ANSWER,
+    call_codes::BUSY,
+    call_codes::REJECTED,
+    call_codes::UNAVAILABLE,
 ];
+
+/// Which jobs one worker step may claim. `run` dispatches call jobs on their own
+/// thread and connection so a ringing phone never delays a printer (ADR 010).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    /// Every job (tests, simulation, a single worker).
+    All,
+    /// Jobs of non-call instruments, and of instruments no longer configured.
+    Print,
+    /// Jobs of call instruments.
+    Call,
+}
+impl Lane {
+    fn admits(self, registry: &Registry, instrument: &str) -> bool {
+        let call = registry.get(instrument).is_some_and(Instrument::is_call);
+        match self {
+            Lane::All => true,
+            Lane::Print => !call,
+            Lane::Call => call,
+        }
+    }
+}
 
 /// A job committed as `dispatching`, to be sent with no transaction open.
 #[derive(Debug)]
@@ -221,13 +260,15 @@ pub struct Claim {
     pub started_at: DateTime<Utc>,
     /// Count of earlier attempts + 1.
     pub attempt: u32,
+    /// Delays before automatic attempts 2, 3, … (the instrument's or Core's).
+    pub retry_backoff: Vec<Duration>,
 }
 
 enum Claimed {
     Idle,
     /// Failed inside the claim transaction (unknown instrument, render error).
     Failed(String),
-    Ready(Claim),
+    Ready(Box<Claim>),
 }
 
 /// Database schema written and accepted by this binary (`PRAGMA user_version`).
@@ -439,6 +480,17 @@ impl Core {
         registry: &Registry,
         fake_provider: bool,
     ) -> Result<bool> {
+        self.inject_to(event, registry, fake_provider, None)
+    }
+    /// `inject` with an explicit target instrument for a call (`machinectl call`).
+    /// `None` routes by channel class.
+    pub fn inject_to(
+        &mut self,
+        event: &Event,
+        registry: &Registry,
+        fake_provider: bool,
+        target: Option<&str>,
+    ) -> Result<bool> {
         event.validate()?;
         let body = serde_json::to_string(event)?;
         let tx = self
@@ -470,7 +522,15 @@ impl Core {
             return Ok(false);
         }
         let now = self.clock.now();
-        let outcome = record_event(&tx, &self.config, now, event, registry, fake_provider)?;
+        let outcome = record_event(
+            &tx,
+            &self.config,
+            now,
+            event,
+            registry,
+            fake_provider,
+            target,
+        )?;
         if outcome.decision == "repeated_within_window" && self.config.pattern_notice {
             behaviour::pattern_notice(&tx, &self.config, now, event, registry)?;
         }
@@ -489,7 +549,11 @@ impl Core {
     /// One worker step: claim (transaction A), device I/O with no transaction open,
     /// complete (transaction B). `Ok(true)` when it did work.
     pub fn tick(&mut self, registry: &Registry) -> Result<bool> {
-        let claim = match self.claim_inner(registry)? {
+        self.tick_lane(registry, Lane::All)
+    }
+    /// `tick` restricted to the jobs of one lane.
+    pub fn tick_lane(&mut self, registry: &Registry, lane: Lane) -> Result<bool> {
+        let claim = match self.claim_inner(registry, lane)? {
             Claimed::Idle => return Ok(false),
             Claimed::Failed(id) => {
                 println!(
@@ -498,7 +562,7 @@ impl Core {
                 );
                 return Ok(true);
             }
-            Claimed::Ready(claim) => claim,
+            Claimed::Ready(claim) => *claim,
         };
         let outcome = match registry.get(&claim.instrument_id) {
             None => Err("instrument_unavailable"),
@@ -519,12 +583,12 @@ impl Core {
     /// rendered payload. `None` when paused, idle, or when the row failed at once
     /// (its instrument is gone or rendering failed; no `dispatching` state then).
     pub fn claim(&mut self, registry: &Registry) -> Result<Option<Claim>> {
-        Ok(match self.claim_inner(registry)? {
-            Claimed::Ready(claim) => Some(claim),
+        Ok(match self.claim_inner(registry, Lane::All)? {
+            Claimed::Ready(claim) => Some(*claim),
             Claimed::Idle | Claimed::Failed(_) => None,
         })
     }
-    fn claim_inner(&mut self, registry: &Registry) -> Result<Claimed> {
+    fn claim_inner(&mut self, registry: &Registry, lane: Lane) -> Result<Claimed> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -554,7 +618,11 @@ impl Core {
             .collect::<rusqlite::Result<_>>()?;
         let mut held = HashSet::new();
         let mut waits = HashMap::new();
-        for instrument in waiting_for.iter().filter_map(|id| registry.get(id)) {
+        for instrument in waiting_for
+            .iter()
+            .filter(|id| lane.admits(registry, id))
+            .filter_map(|id| registry.get(id))
+        {
             if !delivery_setting(&tx, instrument)?.0 {
                 held.insert(instrument.id.clone());
             } else if let Some((window, slot)) = budget(&tx, instrument, now)?.blocked {
@@ -578,7 +646,7 @@ impl Core {
             let mut found = None;
             while let Some(r) = rows.next()? {
                 let instrument: String = r.get(2)?;
-                if !held.contains(&instrument) {
+                if !held.contains(&instrument) && lane.admits(registry, &instrument) {
                     found = Some((r.get(0)?, r.get(1)?, instrument, r.get(3)?));
                     break;
                 }
@@ -625,14 +693,19 @@ impl Core {
             params![serde_json::to_string(&payload)?, now.to_rfc3339(), id],
         )?;
         tx.commit()?;
-        Ok(Claimed::Ready(Claim {
+        let retry_backoff = registry
+            .get(&instrument_id)
+            .and_then(Instrument::retry_backoff)
+            .unwrap_or_else(|| self.retry_backoff.clone());
+        Ok(Claimed::Ready(Box::new(Claim {
             event_id: id,
             instrument_id,
             request,
             payload,
             started_at: now,
             attempt: attempts + 1,
-        }))
+            retry_backoff,
+        })))
     }
     /// Transaction B: records the attempt and the outcome of a claimed job. A no-op
     /// when the row is no longer `dispatching` (recovery dead-lettered it meanwhile).
@@ -669,7 +742,7 @@ impl Core {
         let attempt = DeliveryAttempt {
             event_id: claim.request.event_id,
             delivery_id: claim.request.delivery_id,
-            adapter_id: claim.instrument_id,
+            adapter_id: claim.instrument_id.clone(),
             started_at: claim.started_at,
             completed_at: now,
             result: attempt_result.into(),
@@ -681,7 +754,8 @@ impl Core {
         )?;
         let backoff = (claim.attempt as usize)
             .checked_sub(1)
-            .and_then(|i| self.retry_backoff.get(i));
+            .and_then(|i| claim.retry_backoff.get(i));
+        let mut unanswered = None;
         let result = match (outcome, backoff) {
             (Ok(receipt), _) => {
                 tx.execute(
@@ -698,15 +772,30 @@ impl Core {
                 )?;
                 "retry_scheduled"
             }
-            (Err(_), _) => {
+            (Err(code), _) => {
                 tx.execute(
                     "UPDATE events SET state='failed',dispatch_started=NULL WHERE event_id=?1 AND state='dispatching'",
                     [&claim.event_id],
                 )?;
+                if call_codes::UNANSWERED.contains(&code) {
+                    unanswered = Some(call::record_unanswered(
+                        &tx,
+                        &self.config,
+                        now,
+                        &claim,
+                        code,
+                    )?);
+                }
                 "failed"
             }
         };
         tx.commit()?;
+        if let Some(id) = unanswered {
+            println!(
+                "{}",
+                json!({"action":"telephone_unanswered","event_id":id,"call_event_id":claim.event_id})
+            );
+        }
         Ok(Some(result))
     }
     /// Moves every `dispatching` row to `dead_letter`: the worker died mid-send, so
@@ -865,7 +954,7 @@ impl Core {
         for (id, body) in rows {
             let event: Event = serde_json::from_str(&body)?;
             let decision = policy::evaluate(&event, &self.config, now, Some(&tx))?;
-            let r = routed(&event, decision, registry, false)?;
+            let r = routed(&event, decision, registry, false, None)?;
             tx.execute(
                 "UPDATE events SET state=?1,decision=?2,instrument=?3,request=?4,next_attempt_at=?5,\
                  policy=json_insert(coalesce(policy,'[]'),'$[#]',json(?6)) WHERE event_id=?7",
@@ -1202,7 +1291,7 @@ impl Core {
             }
             gate
         };
-        let mut stmt = self.conn.prepare("SELECT event_id,state,decision,instrument,(SELECT count(*) FROM attempts a WHERE a.event_id=e.event_id),(SELECT json_extract(body,'$.error_code') FROM attempts a WHERE a.event_id=e.event_id ORDER BY id DESC LIMIT 1),next_attempt_at,dispatch_started,behaviour,request IS NULL AND instrument IS NOT NULL FROM events e WHERE json_extract(body,'$.event_type') IS NOT 'heartbeat.tick' ORDER BY rowid")?;
+        let mut stmt = self.conn.prepare("SELECT event_id,state,decision,instrument,(SELECT count(*) FROM attempts a WHERE a.event_id=e.event_id),(SELECT json_extract(body,'$.error_code') FROM attempts a WHERE a.event_id=e.event_id ORDER BY id DESC LIMIT 1),next_attempt_at,dispatch_started,behaviour,request IS NULL AND instrument IS NOT NULL,json_extract(receipt,'$.result') FROM events e WHERE json_extract(body,'$.event_type') IS NOT 'heartbeat.tick' ORDER BY rowid")?;
         let rows = stmt.query_map([], |r| {
             let state = r.get::<_, String>(1)?;
             let instrument = r.get::<_, Option<String>>(3)?;
@@ -1211,7 +1300,7 @@ impl Core {
             let behaviour = r.get::<_, Option<String>>(8)?;
             let composing = r.get::<_, bool>(9)?;
             let waiting = waiting(&state, &decision, instrument.as_deref(), next, composing);
-            Ok(json!({"event_id":r.get::<_,String>(0)?,"state":state,"decision":decision,"instrument":instrument,"attempts":r.get::<_,i64>(4)?,"last_error":r.get::<_,Option<String>>(5)?,"next_attempt_at":next,"dispatch_started":r.get::<_,Option<String>>(7)?,"behaviour":behaviour,"waiting":waiting}))
+            Ok(json!({"event_id":r.get::<_,String>(0)?,"state":state,"decision":decision,"instrument":instrument,"attempts":r.get::<_,i64>(4)?,"last_error":r.get::<_,Option<String>>(5)?,"next_attempt_at":next,"dispatch_started":r.get::<_,Option<String>>(7)?,"behaviour":behaviour,"waiting":waiting,"ack":r.get::<_,Option<String>>(10)?}))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         let memory: i64 = self
             .conn

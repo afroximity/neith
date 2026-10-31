@@ -1,5 +1,5 @@
 [workspace]
-members = ["contracts", "core", "drivers/text-preview", "drivers/escpos", "transports/file", "transports/usb-lp", "transports/tcp-raw", "providers", "sources/weather"]
+members = ["contracts", "core", "drivers/text-preview", "drivers/escpos", "drivers/speech", "transports/file", "transports/usb-lp", "transports/tcp-raw", "transports/telephony", "providers", "sources/weather"]
 resolver = "2"
 
 [workspace.package]

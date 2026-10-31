@@ -17,7 +17,8 @@ services:
       - ./var/state:/state
       - ./var/output:/output
       - ./config:/config:ro
-      # The host provider gateway's socket (deploy/provider-gateway, ADR 007).
+      # Host sockets: provider gateway (deploy/provider-gateway, ADR 007) and
+      # telephony service (deploy/telephony, ADR 009/010).
       - ./var/run:/run/neith
     read_only: true
     cap_drop: [ALL]

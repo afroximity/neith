@@ -121,6 +121,7 @@ impl Transport for UsbLp {
             completed_at: Utc::now(),
             result: AckLevel::Submitted,
             artifact: None,
+            detail: None,
         })
     }
     fn probe(&self) -> Result<DeviceStatus> {

@@ -1,0 +1,11 @@
+[package]
+name = "neith-telephony-transport"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+neith-contracts = { path = "../../contracts" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true

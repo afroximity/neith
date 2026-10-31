@@ -74,7 +74,7 @@ fn create(
         urgency: Urgency::Normal,
         delivery_state: DeliveryState::Pending,
     };
-    let routed = record_event(conn, config, now, &event, registry, false)?;
+    let routed = record_event(conn, config, now, &event, registry, false, None)?;
     let id = event.event_id.to_string();
     audit(
         conn,

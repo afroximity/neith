@@ -112,6 +112,8 @@ pub enum AckLevel {
     Stored,
     /// Bytes accepted by the device or its link; physical output is not confirmed.
     Submitted,
+    /// A call was answered and the message was played (ADR 010); printers never say this.
+    Answered,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DeliveryReceipt {
@@ -124,6 +126,9 @@ pub struct DeliveryReceipt {
     pub result: AckLevel,
     #[serde(default)]
     pub artifact: Option<String>,
+    /// Device-reported metadata (e.g. call timings and the audio hash), never content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<serde_json::Value>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeliveryAttempt {
@@ -147,20 +152,100 @@ pub struct MemoryRecord {
 pub enum ChannelClass {
     PrintPublic,
     PrintPrivate,
+    /// A spoken telephone call (M4/M5, ADR 010). Public content only until M6.
+    Call,
 }
 impl ChannelClass {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PrintPublic => "print_public",
             Self::PrintPrivate => "print_private",
+            Self::Call => "call",
         }
     }
     pub fn accepts(self, privacy: Privacy) -> bool {
         match self {
-            Self::PrintPublic => privacy == Privacy::Public,
+            Self::PrintPublic | Self::Call => privacy == Privacy::Public,
             Self::PrintPrivate => true,
         }
     }
+}
+
+/// What the `speech` driver renders for the `telephony` transport (ADR 010): the
+/// text to speak and how to place the call. Serialized as the payload body.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CallIntent {
+    pub text: String,
+    pub preset: String,
+    pub pre_silence_ms: u32,
+    pub ring_timeout_s: u32,
+    pub max_call_s: u32,
+}
+impl CallIntent {
+    pub const MEDIA_TYPE: &'static str = "application/vnd.neith.call+json";
+    /// Longest spoken text in Unicode scalar values.
+    pub const MAX_TEXT_CHARS: usize = 1000;
+    pub const PRE_SILENCE_MS: std::ops::RangeInclusive<u32> = 0..=5_000;
+    pub const RING_TIMEOUT_S: std::ops::RangeInclusive<u32> = 5..=120;
+    pub const MAX_CALL_S: std::ops::RangeInclusive<u32> = 10..=300;
+    /// Whether `preset` is a plausible daemon preset name (the daemon decides
+    /// whether it exists): 1..=32 of `a-z`, `0-9`, `-`, `_`.
+    pub fn valid_preset(preset: &str) -> bool {
+        !preset.is_empty()
+            && preset.len() <= 32
+            && preset
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"-_".contains(&c))
+    }
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.text.trim().is_empty() && self.text.chars().count() <= Self::MAX_TEXT_CHARS,
+            "call text must contain 1..=1000 characters"
+        );
+        ensure!(
+            !self.text.chars().any(char::is_control),
+            "call text contains control characters"
+        );
+        ensure!(Self::valid_preset(&self.preset), "invalid call preset");
+        ensure!(
+            Self::PRE_SILENCE_MS.contains(&self.pre_silence_ms),
+            "pre_silence_ms must be 0..=5000"
+        );
+        ensure!(
+            Self::RING_TIMEOUT_S.contains(&self.ring_timeout_s),
+            "ring_timeout_s must be 5..=120"
+        );
+        ensure!(
+            Self::MAX_CALL_S.contains(&self.max_call_s),
+            "max_call_s must be 10..=300"
+        );
+        Ok(())
+    }
+}
+
+/// `DeviceError` codes of the `telephony` transport (ADR 010).
+pub mod call_codes {
+    /// Rang out; nobody answered. Nothing was heard: retryable, not budget-counted.
+    pub const NO_ANSWER: &str = "call_no_answer";
+    /// The line was busy. Pre-message.
+    pub const BUSY: &str = "call_busy";
+    /// Congestion or a rejected channel. Pre-message.
+    pub const REJECTED: &str = "call_rejected";
+    /// The telephony daemon is down, unreachable or reports itself unavailable. Pre-message.
+    pub const UNAVAILABLE: &str = "telephony_unavailable";
+    /// The daemon reports a failed call. Terminal.
+    pub const FAILED: &str = "call_failed";
+    /// The daemon or the transport refused the request as invalid. Terminal.
+    pub const INVALID: &str = "call_invalid";
+    /// No answer from the daemon within the deadline; the call may have happened. Terminal.
+    pub const TIMEOUT: &str = "telephony_timeout";
+    /// Malformed, mismatched or missing response; the call may have happened. Terminal.
+    pub const PROTOCOL: &str = "telephony_protocol";
+    /// Codes after which nothing was heard: retried automatically, never budget-counted.
+    pub const PRE_MESSAGE: &[&str] = &[NO_ANSWER, BUSY, REJECTED, UNAVAILABLE];
+    /// Final codes that leave a `telephone.unanswered` event (the voicemail event).
+    pub const UNANSWERED: &[&str] = &[NO_ANSWER, BUSY];
 }
 /// Converts a channel-neutral request into one device format.
 pub trait Driver: Send + Sync {
@@ -316,5 +401,66 @@ mod tests {
         assert!(ChannelClass::PrintPublic.accepts(Privacy::Public));
         assert!(!ChannelClass::PrintPublic.accepts(Privacy::Private));
         assert!(ChannelClass::PrintPrivate.accepts(Privacy::Private));
+        assert!(ChannelClass::Call.accepts(Privacy::Public));
+        assert!(!ChannelClass::Call.accepts(Privacy::Private));
+        assert_eq!(
+            serde_json::to_string(&ChannelClass::Call).unwrap(),
+            "\"call\""
+        );
+    }
+    #[test]
+    fn call_intent_validates_and_answered_receipts_round_trip() {
+        let mut intent = CallIntent {
+            text: "Merhaba".into(),
+            preset: "robot-1".into(),
+            pre_silence_ms: 1200,
+            ring_timeout_s: 30,
+            max_call_s: 90,
+        };
+        intent.validate().unwrap();
+        for bad in [
+            CallIntent {
+                text: " ".into(),
+                ..intent.clone()
+            },
+            CallIntent {
+                text: "a".repeat(1001),
+                ..intent.clone()
+            },
+            CallIntent {
+                text: "a\u{7}".into(),
+                ..intent.clone()
+            },
+            CallIntent {
+                preset: "Robot 1".into(),
+                ..intent.clone()
+            },
+            CallIntent {
+                ring_timeout_s: 1,
+                ..intent.clone()
+            },
+            CallIntent {
+                max_call_s: 301,
+                ..intent.clone()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        intent.text = "ş".repeat(1000);
+        intent.validate().unwrap();
+        let receipt: DeliveryReceipt = serde_json::from_value(serde_json::json!({
+            "event_id": Uuid::new_v4(), "delivery_id": Uuid::new_v4(), "adapter_id": "lab-1",
+            "started_at": "2026-10-31T10:00:00Z", "completed_at": "2026-10-31T10:00:30Z",
+            "result": "answered", "detail": {"talk_ms": 4000}
+        }))
+        .unwrap();
+        assert_eq!(receipt.result, AckLevel::Answered);
+        assert_eq!(receipt.detail.as_ref().unwrap()["talk_ms"], 4000);
+        let old = serde_json::to_string(&DeliveryReceipt {
+            detail: None,
+            ..receipt
+        })
+        .unwrap();
+        assert!(!old.contains("detail"));
     }
 }

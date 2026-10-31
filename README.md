@@ -65,6 +65,21 @@ docker compose exec -T neith machinectl audit 20                     # last 20 a
 
 Before the first start of a build with schema 3 (M1-06/M1-07), keep a copy of the old database: `cp var/state/neith.db var/state/neith.db.schema2` (for schema 2, M1-05: `neith.db.schema1`). Schema 3 only adds tables, but older binaries refuse it; rollback is stop, restore the copy, start the old image.
 
+## Telephone calls (M4+M5)
+
+Neith can speak a message over the telephone: the `speech` driver turns it into a call request and the `telephony` transport hands it to the host telephony service (`deploy/telephony/`, [ADR 009](docs/decisions/009-telephony-service.md)) over `var/run/telephony.sock` (`/run/neith/telephony.sock` in the container, already mounted). The service renders the robot voice, rings the endpoint, waits `pre_silence_ms` after answer, plays the message and hangs up. Configure call instruments in `config/instruments.toml` (see the commented `phone-1`/`lab-1` blocks in the example): `ht802-1` is the analog phone on the HT802, `lab-1` the softphone used by automated tests. The first call instrument is the default for policy; `machinectl call` names one.
+
+```sh
+docker compose exec -T neith machinectl probe phone-1                 # telephony service healthy and endpoint registered? never calls
+docker compose exec -T neith machinectl delivery enable phone-1       # call instruments start disabled, like printers
+docker compose exec -T neith machinectl call phone-1 "Merhaba, kapı açıldı." --wait 120
+docker compose exec -T neith machinectl call phone-1 "Acil durum testi." --urgent --wait 120
+```
+
+`call` records an `owner.call` event (public, normal or `--urgent`) routed to that instrument and prints its decision; `--wait N` reports the outcome without the text: `delivered` with `ack: "answered"` and the call timings, or `failed` with a code. No answer, busy, rejected and a missing telephony service are retried after 5 and 15 minutes (`retry = { backoff_s = [...] }` per instrument) and cost no budget; a call that stays unanswered or busy leaves a `telephone.unanswered` event (the voicemail event: suppressed, visible in `explain`, `memory` and the audit log). In quiet hours only `--urgent` calls go out; others are suppressed (`quiet_hours_call`), never postponed. Call instruments have a budget of 3 per hour and 10 per day by default. Calls run on their own worker thread: a ringing or hung phone never holds a printer job back, and a printer outage never holds a call.
+
+Emergency stop: `machinectl pause` stops all output; `machinectl delivery disable phone-1` stops only the phone (a call already ringing ends within `ring_timeout_s + max_call_s`, or hang up the handset). Details: [ADR 010](docs/decisions/010-call-channel.md).
+
 ## Runtime policy (M2)
 
 Quiet hours, the communication budget, novelty and the scheduler heartbeat are configured in `config/neith.toml` (copy `config/neith.example.toml`; Compose passes it as `NEITH_CONFIG=/config/neith.toml`). Without the file the defaults apply: timezone `Europe/Istanbul`, quiet hours 23:00–08:00 (`quiet_start = quiet_end` disables them), heartbeat every 15 minutes, 3 autonomous prints per channel class per local day, the same observation not repeated within 24 hours ([ADR 006](docs/decisions/006-runtime-config-clock-policy.md)).
@@ -181,12 +196,13 @@ docker compose exec -T neith machinectl replay ce011e12-3fe1-46a2-9684-2fbc72684
 - `contracts/`: schema-v1 events, observations, channel-neutral intents/requests, attempts, memory records, `Driver`/`Transport` traits and channel classes.
 - `core/`: SQLite migrations, runtime config and clock, policy pipeline and scheduler, durable queue, worker, fake provider, instrument registry/config, `machinectl`.
 - `drivers/text-preview/`: stable text preview (32 columns by default), not a real printer encoding.
+- `drivers/speech/` and `transports/telephony/`: call payloads and the telephony service client (M4, [ADR 010](docs/decisions/010-call-channel.md)).
 - `transports/file/`: simulator; atomic file artifacts and acknowledgement sidecars.
 - `config/instruments.example.toml`: instrument configuration; copy to `config/instruments.toml`. Without it, the simulator is the only instrument. `machinectl instruments` shows the active set ([ADR 003](docs/decisions/003-instrument-model.md)).
 - `patterns/manual-observation/`: one meaningful, manually triggered example.
 - `scenarios/fixtures/` and `core/tests/`: golden output and regression scenarios.
 
-Policy permits `observation.manual` and `owner.message` events with normal or urgent urgency, subject to quiet hours, novelty and the communication budget (M2). Private events print only on a `print_private` instrument. Low-urgency and unknown event types are deliberately suppressed with a recorded reason. The optional `NEITH_PROVIDER=fake` is a deterministic local test double. The default `disabled` path constructs the intent directly from the observation.
+Policy permits `observation.manual`, `owner.message` and `owner.call` (M4, call channel) events with normal or urgent urgency, subject to quiet hours, novelty and the communication budget (M2). Private events print only on a `print_private` instrument. Low-urgency and unknown event types are deliberately suppressed with a recorded reason. The optional `NEITH_PROVIDER=fake` is a deterministic local test double. The default `disabled` path constructs the intent directly from the observation.
 
 Intentionally absent at M0 (several have since arrived in M1/M2): physical printing, width/encoding profiles, rate budgets, quiet hours, scheduled behaviors, model-backed providers, semantic memory, additional devices, network API, dashboard, authentication, MQTT, Asterisk, cloud deployment, and server migration. These belong to later milestones. See [architecture](docs/architecture.md), [contract](docs/event-contract.md), [decisions](docs/decisions/001-m0-local-core.md), and [contributing](CONTRIBUTING.md).
 

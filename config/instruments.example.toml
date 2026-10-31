@@ -3,10 +3,12 @@
 #
 # Each instrument = one driver (content -> device format) + one transport
 # (bytes -> device). Core routes by channel_class, never by instrument ID.
-# At most one instrument per channel class until M3 routing exists.
+# At most one instrument per channel class until M3 routing exists; call
+# instruments are the exception: policy uses the first, `machinectl call` names one.
 #
 # channel_class: print_public  (public content only)
 #                print_private (private content; never falls back to public)
+#                call          (spoken telephone call, public only; ADR 010)
 #
 # Delivery gate (ADR 005): physical instruments (every transport except "file")
 # start disabled; nothing prints until `machinectl delivery enable <id>`.
@@ -46,3 +48,32 @@ transport = { kind = "file" }            # optional: path = "/output/other"
 # channel_class = "print_private"
 # driver = { kind = "escpos", paper = "58mm", codepage = "cp857" }
 # transport = { kind = "tcp-raw", host = "192.168.1.50", port = 9100, preflight = true, status_timeout_ms = 2000 }
+
+# --- Telephone calls (M4+M5, ADR 010) ---
+# Needs the host telephony service (deploy/telephony/, ADR 009) listening on
+# var/run/telephony.sock (= /run/neith/telephony.sock in the container).
+# driver "speech": preset = daemon voice preset ("robot-1", "plain", ...),
+#   pre_silence_ms = silence after answer before the message (0..5000, default 1200),
+#   ring_timeout_s (5..120, default 30), max_call_s (10..300, default 90).
+# transport "telephony": endpoint = daemon endpoint name, socket (default
+#   /run/neith/telephony.sock), caller_id (default "NEITH").
+# Gate off by default (`machinectl delivery enable phone-1`); default budget
+# 3/hour, 10/day; retries for no answer/busy/rejected/service down after 300 s
+# and 900 s unless retry = { backoff_s = [...] } (at most 5 delays, 1..86400 s).
+# Emergency stop for the phone only: `machinectl delivery disable phone-1`.
+#
+# The analog phone on the HT802 (primary: keep it first, policy routes here).
+# [[instrument]]
+# id = "phone-1"
+# channel_class = "call"
+# driver = { kind = "speech", preset = "robot-1", pre_silence_ms = 1200, ring_timeout_s = 30, max_call_s = 90 }
+# transport = { kind = "telephony", endpoint = "ht802-1" }
+# limits = { per_hour = 3, per_day = 10 }
+#
+# The softphone of the telephony lab (tests; reached only by `machinectl call lab-1 ...`).
+# [[instrument]]
+# id = "lab-1"
+# channel_class = "call"
+# driver = { kind = "speech", preset = "robot-1", pre_silence_ms = 1200, ring_timeout_s = 20, max_call_s = 60 }
+# transport = { kind = "telephony", endpoint = "lab-1" }
+# retry = { backoff_s = [60] }

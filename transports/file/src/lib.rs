@@ -80,6 +80,7 @@ impl Transport for FileTransport {
             completed_at: Utc::now(),
             result: AckLevel::Stored,
             artifact: Some(format!("{name}/{}", files[0].0)),
+            detail: None,
         };
         write_synced(
             &staging.join("receipt.json"),

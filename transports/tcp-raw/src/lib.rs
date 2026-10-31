@@ -165,6 +165,7 @@ impl Transport for TcpRaw {
             completed_at: Utc::now(),
             result: AckLevel::Submitted,
             artifact: None,
+            detail: None,
         })
     }
     /// The pre-flight alone (also when `preflight = false`): the four `DLE EOT n`

@@ -12,6 +12,14 @@ use serde::Serialize;
 pub const OBSERVATION: &str = "observation.manual";
 pub const OWNER_MESSAGE: &str = "owner.message";
 pub const HEARTBEAT: &str = "heartbeat.tick";
+/// An owner request to speak `message` on the call channel (M4, ADR 010):
+/// spoken verbatim, never worded by a provider, never deferred.
+pub const OWNER_CALL: &str = "owner.call";
+/// Internal record of a call that ended unanswered or busy after its retries
+/// (the roadmap's voicemail event). Never speaks.
+pub const TELEPHONE_UNANSWERED: &str = "telephone.unanswered";
+/// Source of `telephone.unanswered` events.
+pub const TELEPHONY_SOURCE: &str = "neith.telephony";
 /// `events.decision` of a `pending` row waiting for quiet hours to end.
 pub const DEFERRED: &str = "deferred_quiet_hours";
 /// Source of events the core's behaviours create (ADR 008). Behaviour event
@@ -20,6 +28,10 @@ pub const BEHAVIOUR_SOURCE: &str = "neith.behaviour";
 pub const DAILY_SUMMARY: &str = "behaviour.daily_summary";
 pub const PATTERN_NOTICE: &str = "behaviour.pattern_notice";
 
+/// Whether the owner asked for `event` (it bypasses novelty and the budget).
+pub fn is_owner(event: &Event) -> bool {
+    matches!(event.event_type.as_str(), OWNER_MESSAGE | OWNER_CALL)
+}
 /// Whether `event` was created by one of the core's behaviours.
 pub fn is_behaviour(event: &Event) -> bool {
     event.source == BEHAVIOUR_SOURCE
@@ -113,12 +125,19 @@ pub fn evaluate(
         verdict: Verdict::Suppress { reason: "" },
         checks: Vec::new(),
     };
-    let owner = event.event_type == OWNER_MESSAGE;
+    let owner = is_owner(event);
+    let call = event.event_type == OWNER_CALL;
     let behaviour = is_behaviour(event);
     // 1. Event type.
-    let allowed = behaviour || matches!(event.event_type.as_str(), OBSERVATION | OWNER_MESSAGE);
+    let allowed = behaviour
+        || matches!(
+            event.event_type.as_str(),
+            OBSERVATION | OWNER_MESSAGE | OWNER_CALL
+        );
     let detail = if event.event_type == HEARTBEAT {
         "heartbeat_never_speaks"
+    } else if event.event_type == TELEPHONE_UNANSWERED {
+        "internal_never_speaks"
     } else if behaviour {
         "behaviour"
     } else if allowed {
@@ -131,11 +150,28 @@ pub fn evaluate(
         d.verdict = Verdict::Suppress {
             reason: if event.event_type == HEARTBEAT {
                 "heartbeat"
+            } else if event.event_type == TELEPHONE_UNANSWERED {
+                "telephone_unanswered"
             } else {
                 "unsupported_event_type"
             },
         };
         return Ok(d);
+    }
+    // 1b. Channel request: calls carry public content only until M6.
+    if call {
+        let public = event.privacy == Privacy::Public;
+        d.push(
+            "channel",
+            public,
+            if public { "call" } else { "call_public_only" },
+        );
+        if !public {
+            d.verdict = Verdict::Suppress {
+                reason: "private_call_unsupported",
+            };
+            return Ok(d);
+        }
     }
     // 2. Urgency.
     let urgency = match event.urgency {
@@ -158,6 +194,13 @@ pub fn evaluate(
         d.push("quiet_hours", true, format!("outside local={local}"));
     } else if event.urgency == Urgency::Urgent {
         d.push("quiet_hours", true, format!("urgent_passes local={local}"));
+    } else if call {
+        // No deferral to the morning for calls (M4): a stale call is worse than none.
+        d.push("quiet_hours", false, format!("call_quiet local={local}"));
+        d.verdict = Verdict::Suppress {
+            reason: "quiet_hours_call",
+        };
+        return Ok(d);
     } else if owner || behaviour {
         let until = config.quiet_ends_after(now);
         d.push(
@@ -174,7 +217,11 @@ pub fn evaluate(
         };
         return Ok(d);
     }
-    let class = channel_for(event.privacy);
+    let class = if call {
+        ChannelClass::Call
+    } else {
+        channel_for(event.privacy)
+    };
     // 4. Novelty.
     if owner {
         d.push("novelty", true, "owner_bypass");

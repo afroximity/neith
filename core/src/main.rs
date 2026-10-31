@@ -1,8 +1,15 @@
 use anyhow::{bail, ensure, Result};
 use neith_contracts::Event;
-use neith_core::{weather::WeatherWorker, Core, Registry, RuntimeConfig, SCHEMA_VERSION};
+use neith_core::{weather::WeatherWorker, Core, Lane, Registry, RuntimeConfig, SCHEMA_VERSION};
 use serde_json::json;
-use std::{env, io::Read, path::PathBuf, thread, time::Duration};
+use std::{
+    env,
+    io::Read,
+    path::PathBuf,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 fn run() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("help");
@@ -10,6 +17,7 @@ fn run() -> Result<()> {
         println!("machinectl run | inject <json-file|-> | status | instruments | probe <instrument-id> | pause | resume | retry <event-id> | replay <event-id> | explain <event-id> | delivery [enable|disable <instrument-id>] | audit [N] | health");
         println!("machinectl dashboard   (owner page on 0.0.0.0:8080; Compose publishes it on 127.0.0.1:8080 only)");
         println!("machinectl provider usage [--since <hours>] | memory [--kind <kind>] [N]");
+        println!("machinectl call <instrument-id> \"<text>\" [--urgent] [--wait <seconds>]   (owner call; quiet hours allow --urgent only; output has no text)");
         println!("machinectl scenario run <file.yaml> [--preview] | scenario replay <name> | demo printer [--preview] [--wait <seconds>]");
         println!("machinectl simulate week <scenario.yaml> [--report <path>]   (throwaway database under TMPDIR, fake provider, file simulator)");
         println!("  --preview renders without storing or sending and prints the message text (owner command; status and logs never show it)");
@@ -45,6 +53,8 @@ fn run() -> Result<()> {
         "delivery" => matches!(args.len(), 1 | 3),
         "audit" => matches!(args.len(), 1 | 2),
         "provider" => matches!(args.len(), 2 | 4),
+        // Flags are checked by `neith_core::call::parse_args`.
+        "call" => (3..=6).contains(&args.len()),
         "memory" => (1..=4).contains(&args.len()),
         _ => args.len() == 1,
     };
@@ -77,6 +87,7 @@ fn run() -> Result<()> {
     let schedule = runtime.describe();
     let socket = runtime.provider.socket.clone();
     let timezone = runtime.timezone.name().to_owned();
+    let call_runtime = runtime.clone();
     let mut core = Core::open_with(&db, runtime)?;
     match command {
         "run" => {
@@ -92,7 +103,35 @@ fn run() -> Result<()> {
             // Exactly one `run` worker per database: jobs left `dispatching` by a
             // dead worker become dead letters here, never automatic resends.
             core.recover()?;
+            // Call jobs run on their own thread and connection (ADR 010): a call
+            // can take minutes, and printers must not wait for it. Claims stay
+            // single per row (immediate transactions); `recover` above ran first.
+            let registry = Arc::new(registry);
+            let call_worker = if registry.iter().any(|i| i.is_call()) {
+                let mut call_core = Core::open_with(&db, call_runtime)?;
+                let registry = Arc::clone(&registry);
+                Some(thread::Builder::new().name("call-worker".into()).spawn(
+                    move || -> Result<()> {
+                        loop {
+                            if !call_core.tick_lane(&registry, Lane::Call)? {
+                                thread::sleep(Duration::from_millis(250));
+                            }
+                        }
+                    },
+                )?)
+            } else {
+                None
+            };
             loop {
+                if call_worker.as_ref().is_some_and(|w| w.is_finished()) {
+                    let result = call_worker
+                        .map(|w| w.join())
+                        .ok_or_else(|| anyhow::anyhow!("call worker missing"))?;
+                    match result {
+                        Ok(Err(e)) => bail!("call worker stopped: {e}"),
+                        _ => bail!("call worker stopped"),
+                    }
+                }
                 if let Some(result) = weather.as_mut().and_then(|w| w.poll(core.now())) {
                     println!("{}", json!({"action":"weather","result":result}));
                 }
@@ -126,7 +165,7 @@ fn run() -> Result<()> {
                                "outcome":c.outcome,"provider_call":c.provider_call,"stored":c.stored})
                     );
                 }
-                core.tick(&registry)?;
+                core.tick_lane(&registry, Lane::Print)?;
                 thread::sleep(Duration::from_millis(250));
             }
         }
@@ -187,6 +226,51 @@ fn run() -> Result<()> {
                 "{}",
                 json!({"action":"inject","event_id":event.event_id,"result":if inserted {"recorded"} else {"deduplicated"}})
             );
+        }
+        "call" => {
+            let call = neith_core::call::parse_args(&args[1..])?;
+            ensure!(
+                registry.get(&call.instrument).is_some_and(|i| i.is_call()),
+                "not a configured call instrument"
+            );
+            let event = neith_core::call::call_event(&call.text, call.urgent, core.now())?;
+            let id = event.event_id.to_string();
+            core.inject_to(
+                &event,
+                &registry,
+                provider == "fake",
+                Some(&call.instrument),
+            )?;
+            let outcome = core
+                .call_outcome(&id)?
+                .ok_or_else(|| anyhow::anyhow!("call event missing"))?;
+            println!(
+                "{}",
+                json!({"action":"call","event_id":id,"instrument":call.instrument,"urgent":call.urgent,
+                       "decision":outcome["decision"],"state":outcome["state"]})
+            );
+            if let Some(wait) = call.wait_s {
+                // The `run` worker places the call; this only watches the row.
+                let deadline = Instant::now() + Duration::from_secs(wait);
+                let mut outcome = outcome;
+                while outcome["settled"] != true && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(500));
+                    outcome = core
+                        .call_outcome(&id)?
+                        .ok_or_else(|| anyhow::anyhow!("call event missing"))?;
+                }
+                let waiting = if outcome["settled"] == true {
+                    None
+                } else {
+                    core.status(&registry)?["events"]
+                        .as_array()
+                        .and_then(|rows| rows.iter().find(|r| r["event_id"] == id.as_str()))
+                        .map(|r| r["waiting"].clone())
+                };
+                outcome["action"] = json!("call_result");
+                outcome["waiting"] = json!(waiting);
+                println!("{outcome}");
+            }
         }
         "status" => println!(
             "{}",
