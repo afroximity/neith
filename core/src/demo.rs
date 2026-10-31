@@ -5,7 +5,8 @@
 //! and driver render for an event without opening the database or touching a
 //! transport; its bytes equal what `Core::claim` renders later.
 use crate::{
-    delivery_request, eligible_reason, should_speak, unavailable_reason, Core, Decision, Registry,
+    delivery_request, eligible_reason, policy, unavailable_reason, Core, Registry, RuntimeConfig,
+    Verdict,
 };
 use anyhow::{anyhow, bail, ensure, Result};
 use chrono::{DateTime, Utc};
@@ -118,13 +119,35 @@ impl PreviewOutcome {
     }
 }
 
-/// The intake decision and routing of `Core::inject` plus the render of
-/// `Core::claim`, for the request `inject` would store. No database, no transport.
+/// `preview_with` under `RuntimeConfig::unrestricted()` (the policy of `Core::open`).
 pub fn preview(registry: &Registry, event: &Event, fake_provider: bool) -> Result<PreviewOutcome> {
+    preview_with(
+        registry,
+        event,
+        fake_provider,
+        &RuntimeConfig::unrestricted(),
+        Utc::now(),
+    )
+}
+
+/// The intake decision and routing of `Core::inject` plus the render of
+/// `Core::claim`, for the request `inject` would store. No database, no transport:
+/// the stateless checks run; novelty and the communication budget, which need
+/// history, are reported as `not_evaluated_preview` and assumed to pass.
+pub fn preview_with(
+    registry: &Registry,
+    event: &Event,
+    fake_provider: bool,
+    config: &RuntimeConfig,
+    now: DateTime<Utc>,
+) -> Result<PreviewOutcome> {
     event.validate()?;
-    let (decision, instrument) = match should_speak(event) {
-        Decision::Suppress(reason) => (reason, None),
-        Decision::Speak(class) => match registry.route(class) {
+    let (decision, instrument) = match policy::evaluate(event, config, now, None)?.verdict {
+        Verdict::Suppress { reason } => (reason, None),
+        Verdict::Defer { .. } => (policy::DEFERRED, None),
+        Verdict::Speak {
+            channel_class: class,
+        } => match registry.route(class) {
             None => (unavailable_reason(class), None),
             Some(instrument) => (eligible_reason(class), Some(instrument)),
         },
@@ -145,10 +168,25 @@ pub fn scenario_preview(
     registry: &Registry,
     fake_provider: bool,
 ) -> Result<Vec<PreviewOutcome>> {
+    scenario_preview_with(
+        scenario,
+        registry,
+        fake_provider,
+        &RuntimeConfig::unrestricted(),
+    )
+}
+
+pub fn scenario_preview_with(
+    scenario: &Scenario,
+    registry: &Registry,
+    fake_provider: bool,
+    config: &RuntimeConfig,
+) -> Result<Vec<PreviewOutcome>> {
+    let now = Utc::now();
     scenario
         .events
         .iter()
-        .map(|e| preview(registry, e, fake_provider))
+        .map(|e| preview_with(registry, e, fake_provider, config, now))
         .collect()
 }
 
@@ -200,8 +238,9 @@ fn scenario_run(
     registry: &Registry,
     fake_provider: bool,
     db: &Path,
+    config: &RuntimeConfig,
 ) -> Result<()> {
-    let mut core = Core::open(db)?;
+    let mut core = Core::open_with(db, config.clone())?;
     let results = scenario_inject(&mut core, scenario, registry, fake_provider)?;
     for (id, recorded) in &results {
         print(
@@ -226,19 +265,36 @@ fn demo(
     registry: &Registry,
     fake_provider: bool,
     db: &Path,
+    config: &RuntimeConfig,
     preview_only: bool,
     wait: Option<u64>,
 ) -> Result<()> {
-    let event = demo_event(Utc::now());
-    let outcome = preview(registry, &event, fake_provider)?;
+    let now = Utc::now();
+    let event = demo_event(now);
+    let outcome = preview_with(registry, &event, fake_provider, config, now)?;
     if preview_only {
         print(with_action("demo_preview", outcome.to_json()));
         return Ok(());
     }
-    let mut core = Core::open(db)?;
-    core.inject(&event, registry, fake_provider)?;
+    let mut core = Core::open_with(db, config.clone())?;
+    let recorded = core.inject(&event, registry, fake_provider)?;
+    ensure!(recorded, "demo event ID collided");
+    // History checks (novelty, budget) may suppress what the preview allowed; the
+    // stored decision is the one reported.
+    let stored = core
+        .explain(&event.event_id.to_string())?
+        .ok_or_else(|| anyhow!("demo event missing"))?;
+    let outcome = if stored["decision"] == outcome.decision {
+        outcome
+    } else {
+        PreviewOutcome {
+            instrument: None,
+            payload: None,
+            ..outcome
+        }
+    };
     print(
-        json!({"action":"demo","event_id":event.event_id,"decision":outcome.decision,
+        json!({"action":"demo","event_id":event.event_id,"decision":stored["decision"],
                  "instrument":outcome.instrument,
                  "preview":outcome.payload.as_ref().map(|p| &p.preview),
                  "sha256":outcome.sha256()}),
@@ -278,7 +334,13 @@ fn demo(
 
 /// `machinectl scenario …` and `machinectl demo …`. `args` starts with the command.
 /// Preview paths never open the database.
-pub fn command(args: &[String], registry: &Registry, fake_provider: bool, db: &Path) -> Result<()> {
+pub fn command(
+    args: &[String],
+    registry: &Registry,
+    fake_provider: bool,
+    db: &Path,
+    config: &RuntimeConfig,
+) -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["scenario", "run", file] => scenario_run(
@@ -287,10 +349,11 @@ pub fn command(args: &[String], registry: &Registry, fake_provider: bool, db: &P
             registry,
             fake_provider,
             db,
+            config,
         ),
         ["scenario", "run", file, "--preview"] => {
             let scenario = Scenario::load(Path::new(file))?;
-            for outcome in scenario_preview(&scenario, registry, fake_provider)? {
+            for outcome in scenario_preview_with(&scenario, registry, fake_provider, config)? {
                 let mut line = with_action("scenario_preview", outcome.to_json());
                 line["name"] = json!(scenario.name);
                 print(line);
@@ -302,7 +365,14 @@ pub fn command(args: &[String], registry: &Registry, fake_provider: bool, db: &P
                 std::env::var("NEITH_SCENARIOS").unwrap_or_else(|_| "scenarios".into()),
             );
             let scenario = Scenario::load_named(&dir, name)?;
-            scenario_run(&scenario, "scenario_replay", registry, fake_provider, db)
+            scenario_run(
+                &scenario,
+                "scenario_replay",
+                registry,
+                fake_provider,
+                db,
+                config,
+            )
         }
         ["demo", "printer", flags @ ..] => {
             let (mut preview_only, mut wait) = (false, None);
@@ -322,7 +392,7 @@ pub fn command(args: &[String], registry: &Registry, fake_provider: bool, db: &P
                 }
             }
             ensure!(!(preview_only && wait.is_some()), "--preview does not wait");
-            demo(registry, fake_provider, db, preview_only, wait)
+            demo(registry, fake_provider, db, config, preview_only, wait)
         }
         _ => bail!("invalid command arguments"),
     }

@@ -10,29 +10,16 @@ use std::{
 };
 use uuid::Uuid;
 
+pub mod clock;
+pub mod config;
 pub mod demo;
 pub mod instruments;
+pub mod policy;
+pub use clock::{Clock, VirtualClock};
+pub use config::RuntimeConfig;
 pub use demo::{preview, PreviewOutcome, Scenario};
 pub use instruments::{Instrument, Limits, Registry};
-
-#[derive(Debug, PartialEq)]
-pub enum Decision {
-    Speak(ChannelClass),
-    Suppress(&'static str),
-}
-/// Decides whether to speak and on which semantic channel; never names a device.
-pub fn should_speak(event: &Event) -> Decision {
-    if event.event_type != "observation.manual" {
-        return Decision::Suppress("unsupported_event_type");
-    }
-    if event.urgency == Urgency::Low {
-        return Decision::Suppress("low_urgency");
-    }
-    Decision::Speak(match event.privacy {
-        Privacy::Public => ChannelClass::PrintPublic,
-        Privacy::Private => ChannelClass::PrintPrivate,
-    })
-}
+pub use policy::{Check, PolicyDecision, Verdict};
 fn unavailable_reason(class: ChannelClass) -> &'static str {
     match class {
         ChannelClass::PrintPublic => "no_eligible_instrument",
@@ -44,6 +31,88 @@ fn eligible_reason(class: ChannelClass) -> &'static str {
         ChannelClass::PrintPublic => "eligible_public_observation",
         ChannelClass::PrintPrivate => "eligible_private_observation",
     }
+}
+/// Where a policy decision leaves an event row.
+struct Routed {
+    state: &'static str,
+    decision: &'static str,
+    instrument: Option<String>,
+    request: Option<String>,
+    next_attempt_at: Option<i64>,
+    /// The channel class when routed: a speech the novelty and budget checks count.
+    spoken: Option<ChannelClass>,
+    policy: PolicyDecision,
+}
+impl Routed {
+    /// Records the fingerprint of a routed speech; call after the event row exists.
+    fn remember(&self, conn: &Connection, event: &Event) -> Result<()> {
+        if let Some(class) = self.spoken {
+            conn.execute(
+                "INSERT INTO fingerprints(fingerprint,event_id,channel_class,autonomous,spoken_at) VALUES (?1,?2,?3,?4,?5)",
+                params![
+                    policy::fingerprint(event),
+                    event.event_id.to_string(),
+                    class.as_str(),
+                    event.event_type != policy::OWNER_MESSAGE,
+                    self.policy.at.timestamp()
+                ],
+            )?;
+        }
+        Ok(())
+    }
+}
+/// Routes a `Speak` verdict to an instrument and appends the `route` check.
+fn routed(
+    event: &Event,
+    mut policy: PolicyDecision,
+    registry: &Registry,
+    fake_provider: bool,
+) -> Result<Routed> {
+    let (mut state, mut instrument, mut request, mut next_attempt_at, mut spoken) =
+        ("suppressed", None, None, None, None);
+    let decision = match policy.verdict {
+        Verdict::Suppress { reason } => reason,
+        Verdict::Defer { until } => {
+            state = "pending";
+            next_attempt_at = Some(until.timestamp());
+            policy::DEFERRED
+        }
+        Verdict::Speak { channel_class } => {
+            let target = registry.route(channel_class);
+            let detail = target.map_or(unavailable_reason(channel_class), |i| i.id.as_str());
+            policy.checks.push(Check {
+                name: "route",
+                passed: target.is_some(),
+                detail: detail.into(),
+            });
+            match target {
+                None => {
+                    let reason = unavailable_reason(channel_class);
+                    policy.verdict = Verdict::Suppress { reason };
+                    reason
+                }
+                Some(target) => {
+                    state = "pending";
+                    instrument = Some(target.id.clone());
+                    request = Some(serde_json::to_string(&delivery_request(
+                        event,
+                        fake_provider,
+                    ))?);
+                    spoken = Some(channel_class);
+                    eligible_reason(channel_class)
+                }
+            }
+        }
+    };
+    Ok(Routed {
+        state,
+        decision,
+        instrument,
+        request,
+        next_attempt_at,
+        spoken,
+        policy,
+    })
 }
 /// A local test double, with no network client or model dependency.
 pub struct FakeProvider;
@@ -116,7 +185,7 @@ enum Claimed {
 }
 
 /// Database schema written and accepted by this binary (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 const HOUR: i64 = 3_600;
 const DAY: i64 = 86_400;
 
@@ -209,17 +278,46 @@ fn error_code(e: anyhow::Error) -> &'static str {
         .map_or("render_or_delivery_failed", |d| d.0)
 }
 
+/// What one `Core::schedule` call did.
+#[derive(Debug, Default, PartialEq)]
+pub struct Scheduled {
+    /// The `heartbeat.tick` event recorded by this call.
+    pub heartbeat: Option<Uuid>,
+    /// Missed heartbeat periods folded into that one catch-up tick.
+    pub missed: i64,
+    /// Deferred events re-evaluated, with their new `events.decision`.
+    pub reevaluated: Vec<(String, &'static str)>,
+}
+/// `body, state, decision, instrument, next_attempt_at, policy, receipt`.
+type ExplainRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+);
+/// `settings` key: epoch second of the next heartbeat tick.
+const HEARTBEAT_DUE: &str = "heartbeat_due";
+
 pub struct Core {
     conn: Connection,
     retry_backoff: Vec<Duration>,
-    /// Added to `Utc::now()`; zero in production, moved by tests.
-    clock_offset: chrono::TimeDelta,
+    /// System clock in production; virtual in tests and simulation (ADR 006).
+    clock: Clock,
+    config: RuntimeConfig,
     /// Instruments holding a due job back on budget, with the binding window; the
     /// `budget_wait` line is logged only when an instrument enters this map.
     budget_waits: HashMap<String, &'static str>,
 }
 impl Core {
+    /// Opens with `RuntimeConfig::unrestricted()` (M0/M1 intake: no quiet hours,
+    /// novelty or communication budget). `machinectl` uses `open_with`.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, RuntimeConfig::unrestricted())
+    }
+    pub fn open_with(path: &Path, config: RuntimeConfig) -> Result<Self> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
@@ -250,21 +348,31 @@ impl Core {
         if version < 3 {
             tx.execute_batch(include_str!("../migrations/003_gate_budget_audit.sql"))?;
         }
+        if version < 4 {
+            tx.execute_batch(include_str!("../migrations/004_policy.sql"))?;
+        }
         tx.commit()?;
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
         Ok(Self {
             conn,
             retry_backoff: vec![Duration::from_secs(15), Duration::from_secs(60)],
-            clock_offset: chrono::TimeDelta::zero(),
+            clock: Clock::default(),
+            config,
             budget_waits: HashMap::new(),
         })
     }
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now() + self.clock_offset
+    pub fn now(&self) -> DateTime<Utc> {
+        self.clock.now()
     }
-    /// Shifts this Core's clock (budgets, schedules, heartbeat, audit); for tests.
+    pub fn set_clock(&mut self, clock: impl Into<Clock>) {
+        self.clock = clock.into();
+    }
+    /// System clock shifted by `offset` (budgets, schedules, heartbeat, audit); for tests.
     pub fn set_clock_offset(&mut self, offset: chrono::TimeDelta) {
-        self.clock_offset = offset;
+        self.clock = Clock::System(offset);
+    }
+    pub fn config(&self) -> &RuntimeConfig {
+        &self.config
     }
     /// Delays before automatic attempts 2, 3, …; empty disables automatic retry.
     pub fn set_retry_backoff(&mut self, backoff: Vec<Duration>) {
@@ -296,7 +404,7 @@ impl Core {
             let id = event.event_id.to_string();
             audit(
                 &tx,
-                Utc::now() + self.clock_offset,
+                self.clock.now(),
                 "suppressed_duplicate",
                 Some(&id),
                 None,
@@ -305,25 +413,18 @@ impl Core {
             tx.commit()?;
             return Ok(false);
         }
-        let (state, decision, instrument, request) = match should_speak(event) {
-            Decision::Suppress(reason) => ("suppressed", reason, None, None),
-            Decision::Speak(class) => match registry.route(class) {
-                None => ("suppressed", unavailable_reason(class), None, None),
-                Some(instrument) => {
-                    let request = delivery_request(event, fake_provider);
-                    (
-                        "pending",
-                        eligible_reason(class),
-                        Some(instrument.id.as_str()),
-                        Some(serde_json::to_string(&request)?),
-                    )
-                }
-            },
-        };
-        tx.execute("INSERT INTO events(event_id,body,state,decision,instrument,request) VALUES (?1,?2,?3,?4,?5,?6)", params![event.event_id.to_string(),body,state,decision,instrument,request])?;
+        let now = self.clock.now();
+        let decision = policy::evaluate(event, &self.config, now, Some(&tx))?;
+        let outcome = routed(event, decision, registry, fake_provider)?;
+        tx.execute(
+            "INSERT INTO events(event_id,body,state,decision,instrument,request,next_attempt_at,policy) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![event.event_id.to_string(), body, outcome.state, outcome.decision, outcome.instrument,
+                    outcome.request, outcome.next_attempt_at, serde_json::to_string(&[&outcome.policy])?],
+        )?;
+        outcome.remember(&tx, event)?;
         let memory = MemoryRecord {
             event_id: event.event_id,
-            observed_at: Utc::now(),
+            observed_at: now,
             kind: "witness_recorded".into(),
         };
         tx.execute(
@@ -375,7 +476,7 @@ impl Core {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = Utc::now() + self.clock_offset;
+        let now = self.clock.now();
         tx.execute(
             "UPDATE settings SET value=?1 WHERE key='heartbeat'",
             [now.timestamp().to_string()],
@@ -388,7 +489,8 @@ impl Core {
             tx.commit()?;
             return Ok(Claimed::Idle);
         }
-        const DUE: &str = "state='pending' AND (next_attempt_at IS NULL OR next_attempt_at<=?1)";
+        // Deferred rows (no request yet) wait for `schedule` to re-evaluate them.
+        const DUE: &str = "state='pending' AND request IS NOT NULL AND (next_attempt_at IS NULL OR next_attempt_at<=?1)";
         // Instruments with due work that the gate or the budget holds back. Their
         // jobs stay `pending` with no attempt; unknown instruments are not held and
         // fail below as `instrument_unavailable`.
@@ -450,7 +552,7 @@ impl Core {
                     delivery_id: request.delivery_id,
                     adapter_id: instrument_id,
                     started_at: now,
-                    completed_at: Utc::now() + self.clock_offset,
+                    completed_at: self.clock.now(),
                     result: "failed".into(),
                     error_code: Some(code.into()),
                 };
@@ -507,7 +609,7 @@ impl Core {
         if state.as_deref() != Some("dispatching") {
             return Ok(None);
         }
-        let now = Utc::now() + self.clock_offset;
+        let now = self.clock.now();
         let (attempt_result, error_code) = match &outcome {
             Ok(_) => ("delivered", None),
             Err(code) => ("failed", Some(code.to_string())),
@@ -578,7 +680,7 @@ impl Core {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
-        let now = Utc::now() + self.clock_offset;
+        let now = self.clock.now();
         for (id, request, instrument, started) in &rows {
             let request: DeliveryRequest = serde_json::from_str(request)?;
             let started_at = started
@@ -617,8 +719,176 @@ impl Core {
         }
         Ok(rows.len())
     }
+    /// One scheduler step (ADR 006), called by the `run` loop each tick: records a
+    /// due `heartbeat.tick` (at most one, also after downtime) and re-evaluates
+    /// deferred events whose time has come. Opens a write transaction only when
+    /// something is due.
+    pub fn schedule(&mut self, registry: &Registry) -> Result<Scheduled> {
+        let now = self.clock.now();
+        let now_s = now.timestamp();
+        let period = i64::from(self.config.heartbeat_minutes) * 60;
+        let read_due = |conn: &Connection| -> Result<Option<i64>> {
+            Ok(conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key=?1",
+                    [HEARTBEAT_DUE],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|v| v.parse().ok()))
+        };
+        // A due time further away than one period (config change) is recomputed.
+        let heartbeat_work =
+            |due: Option<i64>| period > 0 && due.is_none_or(|d| now_s >= d || d - now_s > period);
+        let deferred_due = |conn: &Connection| -> Result<bool> {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE state='pending' AND request IS NULL AND next_attempt_at<=?1)",
+                [now_s],
+                |r| r.get(0),
+            )?)
+        };
+        if !heartbeat_work(read_due(&self.conn)?) && !deferred_due(&self.conn)? {
+            return Ok(Scheduled::default());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut out = Scheduled::default();
+        let due = read_due(&tx)?;
+        if heartbeat_work(due) {
+            let next = (now_s.div_euclid(period) + 1) * period;
+            if let Some(due) = due.filter(|&d| now_s >= d) {
+                out.missed = (now_s - due) / period;
+                let facts = self.config.heartbeat_facts(now);
+                let event = Event {
+                    event_id: Uuid::new_v4(),
+                    schema_version: 1,
+                    event_type: policy::HEARTBEAT.into(),
+                    created_at: now,
+                    source: "neith.scheduler".into(),
+                    payload: Observation {
+                        message: facts.to_string(),
+                    },
+                    thread_id: None,
+                    privacy: Privacy::Public,
+                    urgency: Urgency::Low,
+                    delivery_state: DeliveryState::Pending,
+                };
+                let decision = policy::evaluate(&event, &self.config, now, None)?;
+                let id = event.event_id.to_string();
+                tx.execute(
+                    "INSERT INTO events(event_id,body,state,decision,policy) VALUES (?1,?2,'suppressed',?3,?4)",
+                    params![id, serde_json::to_string(&event)?, decision.code().unwrap_or("heartbeat"),
+                            serde_json::to_string(&[&decision])?],
+                )?;
+                let detail = json!({"due":due,"missed":out.missed,"quiet":facts["quiet"],"part_of_day":facts["part_of_day"]});
+                audit(
+                    &tx,
+                    now,
+                    "heartbeat",
+                    Some(&id),
+                    None,
+                    Some(&detail.to_string()),
+                )?;
+                out.heartbeat = Some(event.event_id);
+            }
+            tx.execute(
+                "INSERT INTO settings(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![HEARTBEAT_DUE, next.to_string()],
+            )?;
+        }
+        let rows: Vec<(String, String)> = tx
+            .prepare(
+                "SELECT event_id,body FROM events WHERE state='pending' AND request IS NULL AND next_attempt_at<=?1 ORDER BY rowid",
+            )?
+            .query_map([now_s], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, body) in rows {
+            let event: Event = serde_json::from_str(&body)?;
+            let decision = policy::evaluate(&event, &self.config, now, Some(&tx))?;
+            let r = routed(&event, decision, registry, false)?;
+            tx.execute(
+                "UPDATE events SET state=?1,decision=?2,instrument=?3,request=?4,next_attempt_at=?5,\
+                 policy=json_insert(coalesce(policy,'[]'),'$[#]',json(?6)) WHERE event_id=?7",
+                params![r.state, r.decision, r.instrument, r.request, r.next_attempt_at,
+                        serde_json::to_string(&r.policy)?, id],
+            )?;
+            r.remember(&tx, &event)?;
+            audit(
+                &tx,
+                now,
+                "policy_reevaluated",
+                Some(&id),
+                r.instrument.as_deref(),
+                Some(r.decision),
+            )?;
+            out.reevaluated.push((id, r.decision));
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+    /// The redacted "why" chain of one event (exit criterion 4): metadata without
+    /// the message, every policy decision with its checks, the novelty fingerprint,
+    /// audit rows, attempts and the receipt. `None` for an unknown event.
+    pub fn explain(&self, event_id: &str) -> Result<Option<Value>> {
+        let row: Option<ExplainRow> = self
+            .conn
+            .query_row(
+                "SELECT body,state,decision,instrument,next_attempt_at,policy,receipt FROM events WHERE event_id=?1",
+                [event_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .optional()?;
+        let Some((body, state, decision, instrument, next, policy, receipt)) = row else {
+            return Ok(None);
+        };
+        let event: Event = serde_json::from_str(&body)?;
+        let parse = |s: Option<String>| -> Result<Value> {
+            Ok(s.map(|s| serde_json::from_str(&s))
+                .transpose()?
+                .unwrap_or(Value::Null))
+        };
+        let fingerprints: Vec<Value> = self
+            .conn
+            .prepare("SELECT fingerprint,channel_class,autonomous,spoken_at FROM fingerprints WHERE event_id=?1 ORDER BY id")?
+            .query_map([event_id], |r| {
+                Ok(json!({"fingerprint":r.get::<_,String>(0)?,"channel_class":r.get::<_,String>(1)?,
+                          "autonomous":r.get::<_,bool>(2)?,"spoken_at":r.get::<_,i64>(3)?}))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let audit: Vec<Value> = self
+            .conn
+            .prepare("SELECT id,at,action,instrument,detail FROM audit WHERE event_id=?1 ORDER BY id")?
+            .query_map([event_id], |r| {
+                Ok(json!({"id":r.get::<_,i64>(0)?,"at":r.get::<_,String>(1)?,"action":r.get::<_,String>(2)?,
+                          "instrument":r.get::<_,Option<String>>(3)?,"detail":r.get::<_,Option<String>>(4)?}))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let attempts: Vec<Value> = self
+            .conn
+            .prepare("SELECT body FROM attempts WHERE event_id=?1 ORDER BY id")?
+            .query_map([event_id], |r| r.get::<_, String>(0))?
+            .map(|b| Ok(serde_json::from_str(&b?)?))
+            .collect::<Result<_>>()?;
+        let memory: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT body FROM memory WHERE event_id=?1",
+                [event_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(Some(json!({
+            "event": {"event_id":event.event_id,"event_type":event.event_type,"source":event.source,
+                      "created_at":event.created_at,"thread_id":event.thread_id,"privacy":event.privacy,
+                      "urgency":event.urgency},
+            "state": state, "decision": decision, "instrument": instrument, "next_attempt_at": next,
+            "policy": parse(policy)?, "fingerprints": fingerprints, "audit": audit,
+            "attempts": attempts, "receipt": parse(receipt)?, "memory": parse(memory)?,
+        })))
+    }
     pub fn pause(&mut self, paused: bool) -> Result<()> {
-        let now = self.now();
+        let now = self.clock.now();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -643,7 +913,7 @@ impl Core {
             registry.get(instrument_id).is_some(),
             "unknown instrument ID"
         );
-        let now = self.now();
+        let now = self.clock.now();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -692,7 +962,7 @@ impl Core {
     }
     /// `failed` → `pending` with the same delivery ID.
     pub fn retry(&mut self, id: &str) -> Result<bool> {
-        let now = self.now();
+        let now = self.clock.now();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -735,7 +1005,7 @@ impl Core {
         )?;
         audit(
             &tx,
-            Utc::now() + self.clock_offset,
+            self.clock.now(),
             "replay",
             Some(id),
             instrument.as_deref(),
@@ -757,7 +1027,7 @@ impl Core {
             [],
             |r| r.get(0),
         )?;
-        let age = self.now().timestamp() - heartbeat.parse::<i64>()?;
+        let age = self.clock.now().timestamp() - heartbeat.parse::<i64>()?;
         Ok((0..=10).contains(&age))
     }
     /// SHA-256 (hex) and byte count of the payload rendered at claim, never its text.
@@ -786,7 +1056,7 @@ impl Core {
                     r.get(0)
                 })?;
         let paused = paused == "true";
-        let now = self.now();
+        let now = self.clock.now();
         let mut instruments = Vec::new();
         let mut held = HashMap::new();
         for i in registry.iter() {
@@ -811,13 +1081,16 @@ impl Core {
                 held.insert(i.id.clone(), reason);
             }
         }
-        // Order: pause, the gate, a retry not yet due, then the budget.
-        let waiting = |state: &str, instrument: Option<&str>, next: Option<i64>| {
+        // Order: pause, quiet hours, the gate, a retry not yet due, then the budget.
+        let waiting = |state: &str, decision: &str, instrument: Option<&str>, next: Option<i64>| {
             if state != "pending" {
                 return None;
             }
             if paused {
                 return Some("paused");
+            }
+            if decision == policy::DEFERRED {
+                return Some("quiet_hours");
             }
             let gate = instrument.and_then(|i| held.get(i).copied());
             if gate == Some("delivery_disabled") {
@@ -828,17 +1101,31 @@ impl Core {
             }
             gate
         };
-        let mut stmt = self.conn.prepare("SELECT event_id,state,decision,instrument,(SELECT count(*) FROM attempts a WHERE a.event_id=e.event_id),(SELECT json_extract(body,'$.error_code') FROM attempts a WHERE a.event_id=e.event_id ORDER BY id DESC LIMIT 1),next_attempt_at,dispatch_started FROM events e ORDER BY rowid")?;
+        let mut stmt = self.conn.prepare("SELECT event_id,state,decision,instrument,(SELECT count(*) FROM attempts a WHERE a.event_id=e.event_id),(SELECT json_extract(body,'$.error_code') FROM attempts a WHERE a.event_id=e.event_id ORDER BY id DESC LIMIT 1),next_attempt_at,dispatch_started FROM events e WHERE json_extract(body,'$.event_type') IS NOT 'heartbeat.tick' ORDER BY rowid")?;
         let rows = stmt.query_map([], |r| {
             let state = r.get::<_, String>(1)?;
             let instrument = r.get::<_, Option<String>>(3)?;
             let next = r.get::<_, Option<i64>>(6)?;
-            let waiting = waiting(&state, instrument.as_deref(), next);
-            Ok(json!({"event_id":r.get::<_,String>(0)?,"state":state,"decision":r.get::<_,String>(2)?,"instrument":instrument,"attempts":r.get::<_,i64>(4)?,"last_error":r.get::<_,Option<String>>(5)?,"next_attempt_at":next,"dispatch_started":r.get::<_,Option<String>>(7)?,"waiting":waiting}))
+            let decision = r.get::<_, String>(2)?;
+            let waiting = waiting(&state, &decision, instrument.as_deref(), next);
+            Ok(json!({"event_id":r.get::<_,String>(0)?,"state":state,"decision":decision,"instrument":instrument,"attempts":r.get::<_,i64>(4)?,"last_error":r.get::<_,Option<String>>(5)?,"next_attempt_at":next,"dispatch_started":r.get::<_,Option<String>>(7)?,"waiting":waiting}))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         let memory: i64 = self
             .conn
             .query_row("SELECT count(*) FROM memory", [], |r| r.get(0))?;
-        Ok(json!({"paused":paused,"instruments":instruments,"events":rows,"memory_records":memory}))
+        let heartbeat_due: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key=?1",
+                [HEARTBEAT_DUE],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut schedule = self.config.describe();
+        schedule["quiet_now"] = json!(self.config.is_quiet(now));
+        schedule["heartbeat_next_due"] = json!(heartbeat_due.and_then(|v| v.parse::<i64>().ok()));
+        Ok(
+            json!({"paused":paused,"schedule":schedule,"instruments":instruments,"events":rows,"memory_records":memory}),
+        )
     }
 }

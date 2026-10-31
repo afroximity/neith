@@ -10,6 +10,7 @@ COPY providers ./providers
 COPY sources ./sources
 COPY patterns ./patterns
 COPY scenarios ./scenarios
+COPY config/neith.example.toml ./config/neith.example.toml
 RUN cargo build --locked --release && cargo test --locked --workspace --no-run
 CMD ["cargo", "test", "--locked", "--workspace"]
 

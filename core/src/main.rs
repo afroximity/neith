@@ -1,13 +1,13 @@
 use anyhow::{bail, ensure, Result};
 use neith_contracts::Event;
-use neith_core::{Core, Registry, SCHEMA_VERSION};
+use neith_core::{Core, Registry, RuntimeConfig, SCHEMA_VERSION};
 use serde_json::json;
 use std::{env, io::Read, path::PathBuf, thread, time::Duration};
 fn run() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("help");
     if command == "help" {
-        println!("machinectl run | inject <json-file|-> | status | instruments | probe <instrument-id> | pause | resume | retry <event-id> | replay <event-id> | delivery [enable|disable <instrument-id>] | audit [N] | health");
+        println!("machinectl run | inject <json-file|-> | status | instruments | probe <instrument-id> | pause | resume | retry <event-id> | replay <event-id> | explain <event-id> | delivery [enable|disable <instrument-id>] | audit [N] | health");
         println!("machinectl scenario run <file.yaml> [--preview] | scenario replay <name> | demo printer [--preview] [--wait <seconds>]");
         println!("  --preview renders without storing or sending and prints the message text (owner command; status and logs never show it)");
         return Ok(());
@@ -27,7 +27,7 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let arguments_ok = match command {
-        "inject" | "retry" | "replay" => args.len() == 2,
+        "inject" | "retry" | "replay" | "explain" => args.len() == 2,
         // Subcommands and flags are checked by `neith_core::demo::command`.
         "scenario" | "demo" => (2..=5).contains(&args.len()),
         "delivery" => matches!(args.len(), 1 | 3),
@@ -50,6 +50,9 @@ fn run() -> Result<()> {
         );
         return Ok(());
     }
+    let (runtime, runtime_source) = RuntimeConfig::load(&PathBuf::from(
+        env::var("NEITH_CONFIG").unwrap_or_else(|_| "config/neith.toml".into()),
+    ))?;
     let provider = env::var("NEITH_PROVIDER").unwrap_or_else(|_| "disabled".into());
     ensure!(
         matches!(provider.as_str(), "disabled" | "fake"),
@@ -57,19 +60,34 @@ fn run() -> Result<()> {
     );
     if matches!(command, "scenario" | "demo") {
         // Before `Core::open`: `--preview` must not create or touch the database.
-        return neith_core::demo::command(&args, &registry, provider == "fake", &db);
+        return neith_core::demo::command(&args, &registry, provider == "fake", &db, &runtime);
     }
-    let mut core = Core::open(&db)?;
+    let schedule = runtime.describe();
+    let mut core = Core::open_with(&db, runtime)?;
     match command {
         "run" => {
             println!(
                 "{}",
-                json!({"action":"started","schema_version":SCHEMA_VERSION,"provider":provider,"instrument_config":config_source})
+                json!({"action":"started","schema_version":SCHEMA_VERSION,"provider":provider,"instrument_config":config_source,
+                       "runtime_config":runtime_source,"schedule":schedule})
             );
             // Exactly one `run` worker per database: jobs left `dispatching` by a
             // dead worker become dead letters here, never automatic resends.
             core.recover()?;
             loop {
+                let scheduled = core.schedule(&registry)?;
+                if let Some(id) = scheduled.heartbeat {
+                    println!(
+                        "{}",
+                        json!({"action":"heartbeat","event_id":id,"missed":scheduled.missed})
+                    );
+                }
+                for (id, decision) in &scheduled.reevaluated {
+                    println!(
+                        "{}",
+                        json!({"action":"policy_reevaluated","event_id":id,"decision":decision})
+                    );
+                }
                 core.tick(&registry)?;
                 thread::sleep(Duration::from_millis(250));
             }
@@ -118,6 +136,14 @@ fn run() -> Result<()> {
                 None => json!({"action":"replay","queued":false}),
             };
             println!("{out}");
+        }
+        "explain" => {
+            let id =
+                uuid::Uuid::parse_str(&args[1]).map_err(|_| anyhow::anyhow!("invalid event ID"))?;
+            let chain = core
+                .explain(&id.to_string())?
+                .ok_or_else(|| anyhow::anyhow!("unknown event ID"))?;
+            println!("{}", serde_json::to_string_pretty(&chain)?);
         }
         "delivery" if args.len() == 3 => {
             let enabled = match args[1].as_str() {
