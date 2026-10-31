@@ -6,6 +6,7 @@ COPY contracts ./contracts
 COPY core ./core
 COPY drivers ./drivers
 COPY transports ./transports
+COPY providers ./providers
 COPY sources ./sources
 COPY patterns ./patterns
 COPY scenarios ./scenarios

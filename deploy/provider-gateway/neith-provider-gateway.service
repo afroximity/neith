@@ -1,0 +1,22 @@
+# User unit (systemctl --user). Not installed automatically; see README.md in this directory.
+# Adjust NEITH_REPO if the checkout is not at ~/neith.
+[Unit]
+Description=Neith provider gateway (claude -p over a Unix socket)
+After=default.target
+
+[Service]
+Type=simple
+Environment=NEITH_REPO=%h/neith
+ExecStart=/usr/bin/python3 ${NEITH_REPO}/deploy/provider-gateway/neith-provider-gateway.py serve \
+  --socket ${NEITH_REPO}/var/run/provider.sock \
+  --persona-dir ${NEITH_REPO}/patterns/persona \
+  --workdir %S/neith-provider/work \
+  --claude %h/.local/bin/claude
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target
