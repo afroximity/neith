@@ -77,6 +77,16 @@ docker compose exec -T neith machinectl scenario replay printer_poc      # by na
 
 `--preview` runs the same policy, routing and rendering as delivery and prints the message text, byte count and SHA-256 without storing or sending anything. Unlike `status` and logs, preview output contains content: it is an owner command run on demand. `demo printer` uses a new event ID each run, so each run prints once; with `--wait <seconds>` it polls until the job is no longer pending and, when delivered, reports `same_content` by comparing the stored payload's hash with the preview. Scenario events have fixed IDs: the first run records them, later runs and `scenario replay` report them `deduplicated` and print nothing. A scenario file holds `name`, an optional `description` and 1–20 events in the [event contract](docs/event-contract.md) shape (max 64 KiB); see `scenarios/printer_poc.yaml`.
 
+## Weather source (M2-06)
+
+The `sources/weather` crate (`neith-weather`) gives the heartbeat a cached weather reading without a provider call. It requests one [Open-Meteo](https://open-meteo.com/) forecast (HTTPS, no API key, 5 s timeout) for the home location: current temperature, apparent temperature, WMO weather code (mapped to a short Turkish description such as `açık`, `parçalı bulutlu`, `sağanak`), precipitation probability, today's min/max, sunrise and sunset, in `Europe/Istanbul` time.
+
+- **How often:** a reading is reused for one hour; the next heartbeat after that fetches again, so at most about one request per hour. After a failed request it waits 10 minutes before retrying.
+- **Offline:** a failure never reaches the caller loop. It gets the last reading flagged `stale: true` if that is at most 6 hours old, otherwise nothing; a stale reading is never reported as current.
+- **Privacy:** the home coordinates (`NEITH_HOME_LAT` / `NEITH_HOME_LON`) live only in the untracked `.env` and are sent to Open-Meteo with each request; nothing else about the house is sent. They are not logged and do not appear in error messages. The cache (SQLite once wired into the core) holds only the weather values.
+
+Tests use a local fake HTTP server and the recorded fixture `sources/weather/tests/fixtures/forecast.json` (generic coordinates 41.0, 29.0), so they need no network.
+
 ## Operate and verify
 
 ```sh

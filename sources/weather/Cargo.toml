@@ -1,0 +1,10 @@
+[package]
+name = "neith-weather"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
