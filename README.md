@@ -4,7 +4,7 @@ Neith is a self-hosted ambient intelligence runtime: it records observations, de
 
 ## Progress and agent handoff
 
-Milestone 0 is complete; Milestone 1 (one physical printer) is active, with the transport decided in [ADR 002](docs/decisions/002-m1-printer-transport.md). Track remaining phases and the next bounded task in [docs/progress.md](docs/progress.md). New agents should start with [AGENTS.md](AGENTS.md); the tracker contains a reusable continuation prompt.
+Milestone 0 is complete; Milestone 1 (one physical printer) is closing and Milestone 2 (first autonomous behaviours) has started, with the transport decided in [ADR 002](docs/decisions/002-m1-printer-transport.md). Track remaining phases and the next bounded task in [docs/progress.md](docs/progress.md). New agents should start with [AGENTS.md](AGENTS.md); the tracker contains a reusable continuation prompt.
 
 ## Run on a Linux development computer
 
@@ -65,6 +65,20 @@ docker compose exec -T neith machinectl audit 20                     # last 20 a
 
 Before the first start of a build with schema 3 (M1-06/M1-07), keep a copy of the old database: `cp var/state/neith.db var/state/neith.db.schema2` (for schema 2, M1-05: `neith.db.schema1`). Schema 3 only adds tables, but older binaries refuse it; rollback is stop, restore the copy, start the old image.
 
+## Runtime policy (M2)
+
+Quiet hours, the communication budget, novelty and the scheduler heartbeat are configured in `config/neith.toml` (copy `config/neith.example.toml`; Compose passes it as `NEITH_CONFIG=/config/neith.toml`). Without the file the defaults apply: timezone `Europe/Istanbul`, quiet hours 23:00–08:00 (`quiet_start = quiet_end` disables them), heartbeat every 15 minutes, 3 autonomous prints per channel class per local day, the same observation not repeated within 24 hours ([ADR 006](docs/decisions/006-runtime-config-clock-policy.md)).
+
+- During quiet hours only `urgency: "urgent"` events print. An `owner.message` waits until quiet hours end (`status` shows `waiting: "quiet_hours"`); an observation is suppressed with `quiet_hours`.
+- Owner messages (`event_type: "owner.message"`) are not counted by or refused for budget and novelty; pause, the delivery gate and the physical limits still apply.
+- The heartbeat records an internal `heartbeat.tick` (date, weekday, part of day, quiet flag); it never prints and is not listed in `status.events`.
+
+```sh
+docker compose exec -T neith machinectl explain ce011e12-3fe1-46a2-9684-2fbc72684b81   # why it printed (or not): policy checks, audit, attempts; no message text
+```
+
+Before the first start of a build with schema 4, copy the database: `cp var/state/neith.db var/state/neith.db.schema3`.
+
 ## Demo and scenarios
 
 ```sh
@@ -75,7 +89,7 @@ docker compose exec -T neith machinectl scenario run scenarios/printer_poc.yaml
 docker compose exec -T neith machinectl scenario replay printer_poc      # by name from $NEITH_SCENARIOS (default scenarios/)
 ```
 
-`--preview` runs the same policy, routing and rendering as delivery and prints the message text, byte count and SHA-256 without storing or sending anything. Unlike `status` and logs, preview output contains content: it is an owner command run on demand. `demo printer` uses a new event ID each run, so each run prints once; with `--wait <seconds>` it polls until the job is no longer pending and, when delivered, reports `same_content` by comparing the stored payload's hash with the preview. Scenario events have fixed IDs: the first run records them, later runs and `scenario replay` report them `deduplicated` and print nothing. A scenario file holds `name`, an optional `description` and 1–20 events in the [event contract](docs/event-contract.md) shape (max 64 KiB); see `scenarios/printer_poc.yaml`.
+`--preview` runs the same policy (without the history-based novelty and budget checks), routing and rendering as delivery and prints the message text, byte count and SHA-256 without storing or sending anything. Unlike `status` and logs, preview output contains content: it is an owner command run on demand. `demo printer` uses a new event ID each run, so each run prints once; with `--wait <seconds>` it polls until the job is no longer pending and, when delivered, reports `same_content` by comparing the stored payload's hash with the preview. Scenario events have fixed IDs: the first run records them, later runs and `scenario replay` report them `deduplicated` and print nothing. A scenario file holds `name`, an optional `description` and 1–20 events in the [event contract](docs/event-contract.md) shape (max 64 KiB); see `scenarios/printer_poc.yaml`.
 
 ## Operate and verify
 
@@ -110,16 +124,16 @@ docker compose exec -T neith machinectl replay ce011e12-3fe1-46a2-9684-2fbc72684
 ## Milestone 0 boundaries
 
 - `contracts/`: schema-v1 events, observations, channel-neutral intents/requests, attempts, memory records, `Driver`/`Transport` traits and channel classes.
-- `core/`: SQLite migrations, deterministic policy, durable queue, worker, fake provider, instrument registry/config, `machinectl`.
+- `core/`: SQLite migrations, runtime config and clock, policy pipeline and scheduler, durable queue, worker, fake provider, instrument registry/config, `machinectl`.
 - `drivers/text-preview/`: stable text preview (32 columns by default), not a real printer encoding.
 - `transports/file/`: simulator; atomic file artifacts and acknowledgement sidecars.
 - `config/instruments.example.toml`: instrument configuration; copy to `config/instruments.toml`. Without it, the simulator is the only instrument. `machinectl instruments` shows the active set ([ADR 003](docs/decisions/003-instrument-model.md)).
 - `patterns/manual-observation/`: one meaningful, manually triggered example.
 - `scenarios/fixtures/` and `core/tests/`: golden output and regression scenarios.
 
-Policy permits only public `observation.manual` events with normal or urgent urgency. Private, low-urgency, and unknown event types are deliberately suppressed with a recorded reason. The optional `NEITH_PROVIDER=fake` is a deterministic local test double. The default `disabled` path constructs the intent directly from the observation.
+Policy permits `observation.manual` and `owner.message` events with normal or urgent urgency, subject to quiet hours, novelty and the communication budget (M2). Private events print only on a `print_private` instrument. Low-urgency and unknown event types are deliberately suppressed with a recorded reason. The optional `NEITH_PROVIDER=fake` is a deterministic local test double. The default `disabled` path constructs the intent directly from the observation.
 
-Intentionally absent: physical printing, width/encoding profiles, rate budgets, quiet hours, scheduled behaviors, model-backed providers, semantic memory, additional devices, network API, dashboard, authentication, MQTT, Asterisk, cloud deployment, and server migration. These belong to later milestones. See [architecture](docs/architecture.md), [contract](docs/event-contract.md), [decisions](docs/decisions/001-m0-local-core.md), and [contributing](CONTRIBUTING.md).
+Intentionally absent at M0 (several have since arrived in M1/M2): physical printing, width/encoding profiles, rate budgets, quiet hours, scheduled behaviors, model-backed providers, semantic memory, additional devices, network API, dashboard, authentication, MQTT, Asterisk, cloud deployment, and server migration. These belong to later milestones. See [architecture](docs/architecture.md), [contract](docs/event-contract.md), [decisions](docs/decisions/001-m0-local-core.md), and [contributing](CONTRIBUTING.md).
 
 ## Limits and recovery
 

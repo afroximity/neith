@@ -1,14 +1,16 @@
-# Architecture (M0 core, M1 instrument model)
+# Architecture (M0 core, M1 instrument model, M2 policy)
 
-M1 replaced the single wired adapter with configured instruments; see [ADR 003](decisions/003-instrument-model.md). M1-05 split the worker step into two transactions with dead-letter recovery; see [ADR 004](decisions/004-crash-safe-dispatch.md) and "Dispatch" below. M1-06/M1-07 added the per-instrument delivery gate, rolling output budgets and the audit log; see [ADR 005](decisions/005-delivery-gate-and-budgets.md) and "Gate, budgets, audit" below. The rest of this document describes the M0 core.
+M1 replaced the single wired adapter with configured instruments; see [ADR 003](decisions/003-instrument-model.md). M1-05 split the worker step into two transactions with dead-letter recovery; see [ADR 004](decisions/004-crash-safe-dispatch.md) and "Dispatch" below. M1-06/M1-07 added the per-instrument delivery gate, rolling output budgets and the audit log; see [ADR 005](decisions/005-delivery-gate-and-budgets.md) and "Gate, budgets, audit" below. M2-01/M2-02 added the runtime config, clock, scheduler heartbeat, policy pipeline and decision chain; see [ADR 006](decisions/006-runtime-config-clock-policy.md) and "Policy v2 and scheduler" below. The rest of this document describes the M0 core.
 
 One process runs the worker; the same `machinectl` executable opens the local database for operator commands. There is one Compose service, no exposed port, and no service bus. The Rust workspace keeps device code out of Core lifecycle logic.
 
 ```text
 manual Pattern JSON
   -> Event validation
-  -> transaction: original Event + MemoryRecord + policy decision + DeliveryRequest
-  -> durable pending queue (events table)
+  -> transaction: original Event + MemoryRecord + PolicyDecision chain + fingerprint + DeliveryRequest
+     (policy: event type -> urgency -> quiet hours -> novelty -> communication budget -> route)
+  -> durable pending queue (events table); deferred rows wait for the scheduler
+  -> scheduler (each loop): heartbeat.tick (never printed); re-evaluate due deferred events
   -> worker / pause gate / per-instrument delivery gate / hourly+daily budget
   -> transaction A (claim): Registry instrument -> Driver -> RenderedPayload; state dispatching
   -> no transaction: Transport -> device (tcp-raw: DLE EOT pre-flight) or print.txt + receipt.json
@@ -19,7 +21,7 @@ manual Pattern JSON
 
 `contracts` owns versioned input and shared serializable lifecycle types, plus narrow renderer/adapter traits. It has no SQLite or printer dependencies. `MessageIntent` and `DeliveryRequest` carry content and privacy; instrument selection is stored separately. IDs and timestamps appear in sidecars rather than consuming preview width.
 
-Core splits whether to speak (`should_speak`) from instrument selection (`select_instrument`), rendering, and delivery. Normal or urgent public manual observations may speak. Everything else is suppressed. The injected adapter declares only capabilities exercised here: text modality, persistent output, acknowledgement, privacy suitability, and size limit. Availability is demonstrated by delivery, not a speculative discovery service. The composition root wires the one renderer and one instrument.
+Core splits whether to speak (`policy::evaluate`, ADR 006) from instrument selection (`Registry::route`), rendering, and delivery. The policy never names a device; it returns a channel class, a suppression reason or a deferral. The injected adapter declares only capabilities exercised here: text modality, persistent output, acknowledgement, privacy suitability, and size limit. Availability is demonstrated by delivery, not a speculative discovery service. The composition root wires the one renderer and one instrument.
 
 The fake provider is a local deterministic observation-to-intent test double. It is optional and has no HTTP client, keys, SDK, or model dependencies. Disabling it uses the observation template directly. Adding real providers is outside M0.
 
@@ -27,14 +29,17 @@ The simulator produces UTF-8 text previews at 32 scalar columns, deliberately no
 
 ## State and failure semantics
 
-Schema version 3 is `core/migrations/001_initial.sql`, `002_dispatch.sql` and `003_gate_budget_audit.sql`, applied in order under a write transaction using `PRAGMA user_version` (foreign keys are switched off around the migration transaction for the table rebuild and checked with `foreign_key_check` before commit). Rollback journal mode (DELETE), foreign keys, a ten-second busy timeout, and FULL synchronous writes are enabled. A newer database is rejected.
+Schema version 4 is `core/migrations/001_initial.sql`, `002_dispatch.sql`, `003_gate_budget_audit.sql` and `004_policy.sql`, applied in order under a write transaction using `PRAGMA user_version` (foreign keys are switched off around the migration transaction for the table rebuild and checked with `foreign_key_check` before commit). Rollback journal mode (DELETE), foreign keys, a ten-second busy timeout, and FULL synchronous writes are enabled. A newer database is rejected.
 
 - `events`: immutable canonical serialized input, current lifecycle state, recorded reason, chosen instrument, request, rendered payload, successful receipt.
 - `memory`: one durable `MemoryRecord` per accepted witness, correlated by event ID.
 - `attempts`: one record per completed delivery call, including failures, timestamps, adapter and correlation IDs.
 - `settings`: durable pause flag and worker heartbeat used by the health command.
 - `instrument_settings` (schema 3): per-instrument `delivery_enabled` set by `machinectl delivery`.
-- `audit` (schema 3): operator actions and duplicate injections; IDs and machine codes only.
+- `audit` (schema 3): operator actions and duplicate injections; IDs and machine codes only. Schema 4 adds `heartbeat` and `policy_reevaluated`.
+- `events.policy` (schema 4): JSON array of policy decisions (intake, re-evaluations) with their checks.
+- `fingerprints` (schema 4): one row per routed speech (hash of the normalized message, channel class, autonomous flag, time) for novelty and the communication budget.
+- `settings.heartbeat_due` (schema 4): epoch second of the next scheduler heartbeat.
 
 Intake and memory are committed before a worker attempts I/O. Identical injection returns deduplicated; conflicting content under an existing ID fails. Suppression is terminal. No source event is lost on any failure.
 
@@ -56,19 +61,27 @@ Pause holds the next claim; a job already `dispatching` completes. Pause does no
 
 **Restore note (schema 3).** Schema 3 only adds tables and an index, but an older binary refuses it. Copy `var/state/neith.db` to `var/state/neith.db.schema2` before the first run of the new image.
 
+**Restore note (schema 4).** Schema 4 only adds a column, a table and indexes; copy `var/state/neith.db` to `var/state/neith.db.schema3` before the first run of the new image.
+
 ### Gate, budgets, audit (M1-06/M1-07)
 
 `claim` checks, in order: pause (holds everything); then, per instrument with due work, the delivery gate (a stored `instrument_settings` row wins; without one, `file` instruments are enabled and physical instruments are disabled); then the instrument's budget. A held job stays `pending` with no attempt and no retry consumed; the worker claims the oldest due job of an instrument that is not held. Jobs for an instrument no longer in the registry are not held and fail as `instrument_unavailable`. Disabling an instrument does not abort a job already `dispatching`.
 
-Budgets are rolling windows of 3600 s and 86400 s over attempt `started_at`, per instrument (`limits` in the config; physical default 10/hour, 40/day; simulators unlimited unless configured). An attempt counts when bytes may have reached the device: `delivered`, `dead_letter`, or `failed` with a code outside `PRE_BYTE_CODES`. The slot frees (`next_slot_at`) when the attempt that keeps the window at its limit ages out. Replays and retries obey the same budget. The worker logs one `budget_wait` line when an instrument starts holding a job back (in-memory transition state, not once per tick). Core's clock can be offset for tests (`set_clock_offset`).
+Budgets are rolling windows of 3600 s and 86400 s over attempt `started_at`, per instrument (`limits` in the config; physical default 10/hour, 40/day; simulators unlimited unless configured). An attempt counts when bytes may have reached the device: `delivered`, `dead_letter`, or `failed` with a code outside `PRE_BYTE_CODES`. The slot frees (`next_slot_at`) when the attempt that keeps the window at its limit ages out. Replays and retries obey the same budget. The worker logs one `budget_wait` line when an instrument starts holding a job back (in-memory transition state, not once per tick). Core's clock is a `Clock` (system, or a virtual clock for tests and simulation; ADR 006).
 
 `status` lists each instrument's gate and budget usage and gives every pending event a `waiting` reason: `paused`, `delivery_disabled`, `retry_backoff`, `budget_hour`, `budget_day`, or `null`. `audit` rows record `suppressed_duplicate`, `pause`/`resume`, `delivery_enabled`/`delivery_disabled`, `retry`, `replay` (detail: the new delivery ID) and `dead_letter` (detail: `in_doubt`); `machinectl audit [N]` prints the last N as JSON lines.
 
 The simulator writes and fsyncs a staging directory, fsyncs text and receipt, atomically renames the directory, and fsyncs the output parent. It returns an existing receipt only after matching IDs and content. A stale partial staging directory is recreated on retry. Only one worker sends a given job (the claim fences it); the adapter is not an independent multiwriter service. A committed directory without a committed database result is reused after restart. Corrupt/conflicting artifacts fail closed rather than printing again. A worker killed mid-send leaves the row `dispatching`, which becomes a dead letter at the next start; a replay uses a new delivery ID and so a new artifact directory.
 
+### Policy v2 and scheduler (M2-01/M2-02)
+
+Runtime policy comes from `config/neith.toml` (`NEITH_CONFIG`; missing = defaults Europe/Istanbul, quiet 23:00–08:00, heartbeat 15 min, 3 autonomous speeches per channel class per local day, 24 h novelty window). `policy::evaluate` runs named checks in order: event type (`observation.manual`, `owner.message`; heartbeats never speak), urgency (`low` suppressed), quiet hours (only `urgent` passes; owner messages are deferred to `quiet_end`, observations suppressed), novelty (normalized-message fingerprint seen within the window → `repeated_within_window`), communication budget (per class and local day → `communication_budget`). Owner messages bypass novelty and budget but not pause, gate or physical budgets. Routing appends a `route` check. The decision and its checks are stored per event; a deferred event is `pending` without a request until `Core::schedule` re-evaluates it when due (`policy_reevaluated` audit row).
+
+`Core::schedule` also records one `heartbeat.tick` per period (aligned to multiples of the period; due time persisted, one catch-up tick after downtime with `missed` count). Heartbeats are suppressed events with an audit row, no memory row, and are omitted from `status.events`. `machinectl explain <event-id>` joins event metadata, policy decisions, fingerprints, audit rows, attempts, receipt and memory without message text. `Core::open` keeps M1 intake (`RuntimeConfig::unrestricted()`); `machinectl` uses `Core::open_with`.
+
 ### Preview, demo and scenarios (M1-09)
 
-`core/src/demo.rs` runs the intake decision (`should_speak` + `registry.route`) and the driver `render` for the exact `DeliveryRequest` that `inject` stores (`delivery_request`, `delivery_id = event_id`), without opening the database or touching a transport. Its bytes therefore equal what `claim` renders and the transport sends; `Core::rendered_digest` exposes the stored payload only as SHA-256 and byte count so `demo printer --wait` can compare without reading text. Scenario files (`scenarios/*.yaml`, at most 64 KiB and 20 events) hold Event-contract events with fixed IDs, so a second run or `scenario replay <name>` deduplicates. YAML parse errors are not echoed, as with `inject`. `--preview` output contains message text by design: it is an owner command run on demand; `status` and logs stay redacted.
+`core/src/demo.rs` runs the intake decision (`policy::evaluate` without history + `registry.route`) and the driver `render` for the exact `DeliveryRequest` that `inject` stores (`delivery_request`, `delivery_id = event_id`), without opening the database or touching a transport. Its bytes therefore equal what `claim` renders and the transport sends; `Core::rendered_digest` exposes the stored payload only as SHA-256 and byte count so `demo printer --wait` can compare without reading text. Scenario files (`scenarios/*.yaml`, at most 64 KiB and 20 events) hold Event-contract events with fixed IDs, so a second run or `scenario replay <name>` deduplicates. YAML parse errors are not echoed, as with `inject`. `--preview` output contains message text by design: it is an owner command run on demand; `status` and logs stay redacted.
 
 ## Operational boundaries
 
@@ -76,4 +89,4 @@ Runtime is non-root, has a read-only image, no capabilities, no published ports,
 
 The worker updates a heartbeat each tick, including while paused. Health checks require a recent heartbeat; health does not imply the output destination is writable. A failed output path is surfaced through recorded failed delivery and status. Filesystem failures cannot erase an already committed input.
 
-M0 had no hardware adapter, hardware retry policy, scheduler, rate limiting, quiet hours, LLM, phone, server deployment, or future-device packages. M1 adds the printer transports, bounded pre-byte retry, dead letters, the per-instrument delivery gate and hourly/daily physical budgets.
+M0 had no hardware adapter, hardware retry policy, scheduler, rate limiting, quiet hours, LLM, phone, server deployment, or future-device packages. M1 adds the printer transports, bounded pre-byte retry, dead letters, the per-instrument delivery gate and hourly/daily physical budgets. M2 adds the scheduler heartbeat, quiet hours, the communication budget and novelty.

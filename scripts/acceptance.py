@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated M0/M1-05/M1-06 acceptance, repeated twice. Keeps evidence under var/acceptance-* ."""
+"""Isolated M0/M1-05/M1-06/M2-01/M2-02 acceptance, repeated twice. Keeps evidence under var/acceptance-* ."""
 import json
 import os
 from pathlib import Path
@@ -7,6 +7,21 @@ import sqlite3
 import subprocess
 import time
 import uuid
+
+# M0/M1 blocks run with the M2 policy relaxed: no quiet hours (quiet_start =
+# quiet_end), novelty off, a budget the blocks cannot reach. The last block
+# switches to a strict config around the current time.
+RELAXED = """[schedule]
+timezone = "UTC"
+quiet_start = "00:00"
+quiet_end = "00:00"
+heartbeat_minutes = 1
+[budget]
+autonomous_per_day = 1000
+[novelty]
+window_hours = 0
+"""
+NOT_HEARTBEAT = "json_extract(body,'$.event_type') != 'heartbeat.tick'"
 
 ROOT = Path(__file__).resolve().parents[1]
 # Override when several checkouts run acceptance at once, so each tests its own build.
@@ -21,12 +36,16 @@ def scenario(number):
     state, output = root / 'state', root / 'output'
     state.mkdir(parents=True, mode=0o700)
     output.mkdir(mode=0o700)
+    conf = root / 'config'
+    conf.mkdir(mode=0o700)
+    (conf / 'neith.toml').write_text(RELAXED)
     config = root / 'compose.json'
     config.write_text(json.dumps({'services': {'neith': {
         'image': IMAGE,
         'user': f'{os.getuid()}:{os.getgid()}',
-        'environment': {'NEITH_DB': '/state/neith.db', 'NEITH_OUTPUT': '/output', 'NEITH_PROVIDER': 'disabled'},
-        'volumes': [f'{state}:/state', f'{output}:/output'],
+        'environment': {'NEITH_DB': '/state/neith.db', 'NEITH_OUTPUT': '/output', 'NEITH_PROVIDER': 'disabled',
+                        'NEITH_CONFIG': '/config/neith.toml'},
+        'volumes': [f'{state}:/state', f'{output}:/output', f'{conf}:/config:ro'],
         'read_only': True,
         'cap_drop': ['ALL'], 'security_opt': ['no-new-privileges:true'],
         'healthcheck': {'test': ['CMD', 'machinectl', 'health'], 'interval': '1s', 'timeout': '12s', 'retries': 15},
@@ -110,7 +129,7 @@ def scenario(number):
         db.close()
         dc('up', '-d', '--wait', capture_output=True)
         started = dc('logs', '--no-color', capture_output=True).stdout
-        assert '"schema_version":3' in started and '"dead_letter":1' in started
+        assert '"schema_version":4' in started and '"runtime_config":"file"' in started and '"dead_letter":1' in started
         row = wait_state(in_doubt['event_id'], 'dead_letter')
         assert row['attempts'] == 2 and row['last_error'] == 'in_doubt'
         time.sleep(1)
@@ -124,7 +143,7 @@ def scenario(number):
         logs = dc('logs', '--no-color', capture_output=True).stdout
         assert 'PRIVATE_SENTINEL' not in logs
         with sqlite3.connect(state / 'neith.db') as db:
-            assert db.execute('select count(*) from events').fetchone()[0] == 4
+            assert db.execute(f'select count(*) from events where {NOT_HEARTBEAT}').fetchone()[0] == 4
             assert db.execute('select count(*) from attempts').fetchone()[0] == 6
             assert db.execute('select count(*) from memory').fetchone()[0] == 4
             original = json.loads(db.execute('select body from events where event_id=?', (failed['event_id'],)).fetchone()[0])
@@ -169,15 +188,60 @@ def scenario(number):
         assert 'PRIVATE_SENTINEL' not in json.dumps(audit)
         assert len(ctl_lines('audit', '2')) == 2
         with sqlite3.connect(state / 'neith.db') as db:
-            assert db.execute('select count(*) from events').fetchone()[0] == 6
+            assert db.execute(f'select count(*) from events where {NOT_HEARTBEAT}').fetchone()[0] == 6
             assert db.execute('select count(*) from attempts').fetchone()[0] == 8
             assert db.execute('select count(*) from memory').fetchone()[0] == 6
-            assert db.execute('select count(*) from audit').fetchone()[0] == 10
-            assert db.execute('pragma user_version').fetchone()[0] == 3
+            assert db.execute("select count(*) from audit where action != 'heartbeat'").fetchone()[0] == 10
+            assert db.execute('pragma user_version').fetchone()[0] == 4
         db.close()
         assert len(list(output.glob('*/print.txt'))) == 6
         assert 'PRIVATE_SENTINEL' not in dc('logs', '--no-color', capture_output=True).stdout
-        print(f'Acceptance pass {number}: PASS (kill/recreate, queue, memory, pause, print, suppression, failure, retry, dedupe, dead letter, replay, delivery gate, audit)')
+        # M2-01/M2-02: strict policy with quiet hours around the current UTC time.
+        now = time.gmtime()
+        minute = now.tm_hour * 60 + now.tm_min
+        hm = lambda m: f'{(m // 60) % 24:02d}:{m % 60:02d}'
+        midnight = int(time.time()) - (now.tm_hour * 3600 + now.tm_min * 60 + now.tm_sec)
+        with sqlite3.connect(state / 'neith.db') as db:
+            spoken = db.execute('select count(*) from fingerprints where autonomous=1 and spoken_at>=?',
+                                (midnight,)).fetchone()[0]
+        db.close()
+        (conf / 'neith.toml').write_text(
+            f'[schedule]\ntimezone = "UTC"\nquiet_start = "{hm(minute - 60)}"\n'
+            f'quiet_end = "{hm(minute + 120)}"\n[budget]\nautonomous_per_day = {spoken + 1}\n'
+            '[novelty]\nwindow_hours = 24\n')
+        dc('down', capture_output=True)
+        dc('up', '-d', '--wait', capture_output=True)
+        assert ctl('status')['schedule']['quiet_now'] is True
+        before = set(output.iterdir())
+        quiet = dict(event, event_id=str(uuid.uuid4()), payload={'message': 'QUIET_SENTINEL'})
+        inject(quiet)
+        assert wait_state(quiet['event_id'], 'suppressed')['decision'] == 'quiet_hours'
+        urgent = dict(event, event_id=str(uuid.uuid4()), urgency='urgent', payload={'message': 'URGENT_SENTINEL'})
+        inject(urgent)
+        assert wait_state(urgent['event_id'], 'delivered')['decision'] == 'eligible_public_observation'
+        repeat = dict(urgent, event_id=str(uuid.uuid4()), payload={'message': '  urgent_sentinel '})
+        inject(repeat)
+        assert wait_state(repeat['event_id'], 'suppressed')['decision'] == 'repeated_within_window'
+        over = dict(urgent, event_id=str(uuid.uuid4()), payload={'message': 'OVER_BUDGET_SENTINEL'})
+        inject(over)
+        assert wait_state(over['event_id'], 'suppressed')['decision'] == 'communication_budget'
+        owner = dict(event, event_id=str(uuid.uuid4()), event_type='owner.message',
+                     payload={'message': 'OWNER_SENTINEL'})
+        inject(owner)
+        row = wait_state(owner['event_id'], 'pending')
+        assert row['decision'] == 'deferred_quiet_hours' and row['waiting'] == 'quiet_hours'
+        assert row['next_attempt_at'] == midnight + ((minute + 120) % 1440) * 60 + (86400 if minute + 120 >= 1440 else 0)
+        time.sleep(1)
+        assert len(set(output.iterdir()) - before) == 1
+        chain = ctl('explain', urgent['event_id'])
+        assert [c['name'] for c in chain['policy'][0]['checks']] == [
+            'event_type', 'urgency', 'quiet_hours', 'novelty', 'communication_budget', 'route']
+        assert chain['state'] == 'delivered' and chain['attempts'][0]['result'] == 'delivered'
+        assert ctl('explain', owner['event_id'])['policy'][0]['verdict'] == 'defer'
+        assert ctl('explain', over['event_id'])['policy'][0]['checks'][-1]['passed'] is False
+        leaked = json.dumps(evidence) + dc('logs', '--no-color', capture_output=True).stdout
+        assert 'SENTINEL' not in leaked
+        print(f'Acceptance pass {number}: PASS (kill/recreate, queue, memory, pause, print, suppression, failure, retry, dedupe, dead letter, replay, delivery gate, audit, schema 4, quiet hours, urgent, novelty, communication budget, deferral, explain)')
     finally:
         output.chmod(0o700)
         (root / 'transcript.json').write_text(json.dumps(evidence, indent=2))

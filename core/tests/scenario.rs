@@ -1,5 +1,5 @@
 use neith_contracts::*;
-use neith_core::{should_speak, Core, Decision, FakeProvider, Registry};
+use neith_core::{policy, Core, FakeProvider, Registry, RuntimeConfig, Verdict};
 use neith_text_preview::TextPreview;
 use std::{
     fs,
@@ -52,24 +52,29 @@ fn request(e: &Event) -> DeliveryRequest {
         intent: FakeProvider.intent(&e.payload, e.privacy),
     }
 }
+fn verdict(e: &Event) -> Verdict {
+    policy::evaluate(e, &RuntimeConfig::unrestricted(), chrono::Utc::now(), None)
+        .unwrap()
+        .verdict
+}
 #[test]
 fn deterministic_policy_selects_and_suppresses() {
+    let speak = |channel_class| Verdict::Speak { channel_class };
+    let suppress = |reason| Verdict::Suppress { reason };
     let mut e = event();
-    assert_eq!(should_speak(&e), Decision::Speak(ChannelClass::PrintPublic));
+    assert_eq!(verdict(&e), speak(ChannelClass::PrintPublic));
     e.privacy = Privacy::Private;
-    assert_eq!(
-        should_speak(&e),
-        Decision::Speak(ChannelClass::PrintPrivate)
-    );
+    assert_eq!(verdict(&e), speak(ChannelClass::PrintPrivate));
     e = event();
     e.urgency = Urgency::Low;
-    assert_eq!(should_speak(&e), Decision::Suppress("low_urgency"));
+    assert_eq!(verdict(&e), suppress("low_urgency"));
     e = event();
     e.event_type = "unknown".into();
-    assert_eq!(
-        should_speak(&e),
-        Decision::Suppress("unsupported_event_type")
-    );
+    assert_eq!(verdict(&e), suppress("unsupported_event_type"));
+    e.event_type = "heartbeat.tick".into();
+    assert_eq!(verdict(&e), suppress("heartbeat"));
+    e.event_type = "owner.message".into();
+    assert_eq!(verdict(&e), speak(ChannelClass::PrintPublic));
 }
 #[test]
 fn stable_thermal_fixture() {
@@ -901,7 +906,7 @@ fn schema_one_database_migrates_to_the_current_schema() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        3
+        4
     );
     let (body, receipt): (String, String) = db
         .query_row(
@@ -1152,7 +1157,7 @@ fn only_attempts_that_may_have_printed_consume_budget() {
 }
 
 #[test]
-fn schema_two_database_migrates_to_three_and_four_is_refused() {
+fn schema_two_database_migrates_to_current_and_five_is_refused() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("neith.db");
     let output = dir.path().join("output");
@@ -1192,14 +1197,14 @@ fn schema_two_database_migrates_to_three_and_four_is_refused() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        3
+        4
     );
-    db.execute_batch("PRAGMA user_version=4;").unwrap();
+    db.execute_batch("PRAGMA user_version=5;").unwrap();
     assert!(Core::open(&path).is_err());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        4
+        5
     );
 }
 

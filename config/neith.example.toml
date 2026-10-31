@@ -1,0 +1,28 @@
+# Copy to config/neith.toml (untracked) to change the runtime policy (ADR 006).
+# `machinectl` reads NEITH_CONFIG (Compose: /config/neith.toml). Without that file
+# the values below apply; every key is optional and unknown keys are rejected.
+
+[schedule]
+# IANA timezone for quiet hours, the local day and heartbeat facts.
+timezone = "Europe/Istanbul"
+# Local HH:MM. During quiet hours only urgency = "urgent" events speak; an
+# owner.message is deferred until quiet_end, an observation is suppressed.
+# The range wraps over midnight when quiet_start > quiet_end.
+# quiet_start = quiet_end means no quiet hours.
+quiet_start = "23:00"
+quiet_end = "08:00"
+# Scheduler heartbeat (internal heartbeat.tick event, never printed), 0..1440;
+# 0 disables it. Ticks fall on multiples of the period.
+heartbeat_minutes = 15
+
+[budget]
+# Autonomous (non-owner) speeches per channel class per local day, 0..1000.
+# owner.message is not counted and never refused by this budget. The physical
+# per-instrument limits in instruments.toml (ADR 005) still apply below this.
+autonomous_per_day = 3
+
+[novelty]
+# The same normalized observation (lowercased, whitespace collapsed) spoken
+# within this many hours is suppressed as repeated_within_window, 0..8760;
+# 0 disables the check. owner.message is exempt.
+window_hours = 24

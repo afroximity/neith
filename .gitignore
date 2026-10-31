@@ -5,3 +5,4 @@
 
 __pycache__/
 /config/instruments.toml
+/config/neith.toml

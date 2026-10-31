@@ -2,7 +2,7 @@
 use neith_core::demo::{
     self, demo_event, preview, scenario_inject, scenario_preview, sha256_hex, Scenario,
 };
-use neith_core::{Core, Registry};
+use neith_core::{Core, Registry, RuntimeConfig};
 use std::{
     fs,
     io::{Read, Write},
@@ -42,6 +42,10 @@ fn artifacts(output: &Path) -> Vec<PathBuf> {
         .unwrap_or_default();
     v.sort();
     v
+}
+/// `demo::command` under the M1 intake policy (`Core::open`'s config).
+fn command(args: &[String], registry: &Registry, fake: bool, db: &Path) -> anyhow::Result<()> {
+    demo::command(args, registry, fake, db, &RuntimeConfig::unrestricted())
 }
 fn args(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
@@ -90,14 +94,14 @@ fn preview_writes_nothing() {
     scenario_preview(&printer_poc(), &registry, true).unwrap();
     let file = repo().join("scenarios/printer_poc.yaml");
     let file = file.to_str().unwrap();
-    demo::command(
+    command(
         &args(&["scenario", "run", file, "--preview"]),
         &registry,
         false,
         &db,
     )
     .unwrap();
-    demo::command(
+    command(
         &args(&["demo", "printer", "--preview"]),
         &registry,
         false,
@@ -112,7 +116,7 @@ fn preview_writes_nothing() {
     scenario_inject(&mut core, &printer_poc(), &registry, false).unwrap();
     drop(core);
     let before = fs::read(&db).unwrap();
-    demo::command(
+    command(
         &args(&["scenario", "run", file, "--preview"]),
         &registry,
         false,
@@ -240,7 +244,7 @@ fn replay_deduplicates_and_prints_once() {
     assert!(!core.tick(&registry).unwrap());
     // The command path deduplicates too.
     drop(core);
-    demo::command(
+    command(
         &args(&[
             "scenario",
             "run",
@@ -273,7 +277,7 @@ fn demo_uses_a_fresh_event_each_run() {
     let registry = escpos_file(&out);
     let db = dir.path().join("neith.db");
     for _ in 0..2 {
-        demo::command(&args(&["demo", "printer"]), &registry, false, &db).unwrap();
+        command(&args(&["demo", "printer"]), &registry, false, &db).unwrap();
     }
     let mut core = Core::open(&db).unwrap();
     while core.tick(&registry).unwrap() {}
@@ -289,7 +293,7 @@ fn demo_uses_a_fresh_event_each_run() {
         &["scenario", "walk", "x"],
     ] {
         assert!(
-            demo::command(&args(bad), &registry, false, &db).is_err(),
+            command(&args(bad), &registry, false, &db).is_err(),
             "{bad:?}"
         );
     }
@@ -315,7 +319,7 @@ fn demo_wait_reports_same_content_once_delivered() {
         panic!("no demo job");
     });
     let registry = escpos_file(&out);
-    demo::command(
+    command(
         &args(&["demo", "printer", "--wait", "10"]),
         &registry,
         false,
