@@ -8,6 +8,7 @@ fn run() -> Result<()> {
     let command = args.first().map(String::as_str).unwrap_or("help");
     if command == "help" {
         println!("machinectl run | inject <json-file|-> | status | instruments | probe <instrument-id> | pause | resume | retry <event-id> | replay <event-id> | explain <event-id> | delivery [enable|disable <instrument-id>] | audit [N] | health");
+        println!("machinectl dashboard   (owner page on 0.0.0.0:8080; Compose publishes it on 127.0.0.1:8080 only)");
         println!("machinectl scenario run <file.yaml> [--preview] | scenario replay <name> | demo printer [--preview] [--wait <seconds>]");
         println!("  --preview renders without storing or sending and prints the message text (owner command; status and logs never show it)");
         return Ok(());
@@ -179,6 +180,8 @@ fn run() -> Result<()> {
                 println!("{row}");
             }
         }
+        // Owner page: injects owner messages through Core; never claims or dispatches.
+        "dashboard" => neith_core::dashboard::run(core, registry, provider == "fake")?,
         "health" => ensure!(core.healthy()?, "worker heartbeat stale"),
         _ => bail!("unknown command; run machinectl help"),
     }
