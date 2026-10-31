@@ -21,6 +21,9 @@ Written 2026-10-31 from the owner's description, with the agent's commentary and
 | Outbound phone | nothing yet | M4 (Asterisk + softphone) then M5 (HT802 FXS1) |
 | Pick up and talk | nothing yet | M6 in the roadmap ("inbound speech", voicemail). See 3.3 |
 | Voice | nothing yet | M4 TTS pipeline: TTS → effects → 8 kHz μ-law (see 3.4) |
+| Owner dashboard | `machinectl inject` / `status` | A minimal local page: message in, reply out as print or call (see 3.8). Roadmap parks dashboards; the owner pulled this narrow form forward |
+| Heartbeat | worker tick + `settings` heartbeat (health only) | M2 scheduler that knows date, time, quiet hours and weather (see 3.9) |
+| Usage tracing | nothing yet | `provider_calls` audit table and `machinectl provider usage` (see 3.10) |
 
 ## 3. Agent commentary
 
@@ -37,11 +40,12 @@ What Anthropic's own terms say (read the same day from `code.claude.com/docs/en/
 
 Reading for Neith, a single-owner personal system: running the unmodified `claude` binary under the owner's own login is the pattern the terms explicitly leave open; what is forbidden is a product doing it for other users, and any handling of the OAuth token by Neith itself. So the design rules are: Neith never touches `~/.claude` credentials or `CLAUDE_CODE_OAUTH_TOKEN`; it only executes the published binary; the owner logs in once with `claude auth login`. Usage counts against the plan's limits, so M2's budgets must cap provider calls per hour/day, and Neith must degrade to deterministic behaviours when the limit is hit.
 
-Recommended shape, in order of preference:
+Connector shapes (the owner chose **2** first on 2026-10-31, then **3**; **1** stays available because the plan is Max 5x; OpenRouter may follow as a fourth, plain-HTTP connector):
 
-1. **`claude` connector using the plan's API credits.** If the owner's plan is Max (or Ultra/Team), link a Console organization and use its API key: standard HTTP to the Claude API from the Rust core, full API surface, no subprocess, no Node in the container, no policy ambiguity, credits refresh monthly. This is "connector on the subscription" in the cleanest form. Needs to be confirmed against the owner's plan.
-2. **`claude-code` connector (Hermes pattern).** A small host-side gateway runs `claude -p --output-format json --json-schema … --max-turns 1 --permission-prompts none` with the owner's login, and exposes a local Unix socket that the Neith container talks to. Credentials stay on the host, outside the container and outside the repo. Note from the docs: `--bare` does **not** use the subscription login (it reads no OAuth credentials), so the gateway must run without `--bare` and isolate itself from the owner's hooks, MCP servers and CLAUDE.md by other means (a dedicated working directory and `CLAUDE_CONFIG_DIR` profile, as Hermes does). Draws from the plan's Claude Code limits at the `claude -p` rate (Hermes measured roughly 60% of the interactive throughput).
-3. **`codex` connector.** Same gateway pattern around the Codex CLI logged in with the ChatGPT plan, for a second brain or fallback. OpenAI's terms for that usage must be checked the same way before it is built.
+1. **`claude-api` connector using the plan's API credits.** The plan is Max 5x, so a linked Console organization can provide an API key: standard HTTP to the Claude API from the Rust core, full API surface, no subprocess, no Node in the container, no policy ambiguity, credits refresh monthly. Not the owner's first choice; worth adding later as a second Claude connector if the Claude Code limits bite, since the credits are otherwise unused.
+2. **`claude-code` connector (Hermes pattern), the owner's choice.** A small host-side gateway runs `claude -p --output-format json --json-schema … --max-turns 1 --permission-prompts none` with the owner's login, and exposes a local Unix socket that the Neith container talks to. Credentials stay on the host, outside the container and outside the repo. Note from the docs: `--bare` does **not** use the subscription login (it reads no OAuth credentials), so the gateway must run without `--bare` and isolate itself from the owner's hooks, MCP servers and CLAUDE.md by other means (a dedicated working directory and `CLAUDE_CONFIG_DIR` profile, as Hermes does). Draws from the plan's Claude Code limits at the `claude -p` rate (Hermes measured roughly 60% of the interactive throughput).
+3. **`codex` connector, also wanted.** Same gateway pattern around the Codex CLI (`codex exec --json`) logged in with the ChatGPT plan, for a second brain or fallback. OpenAI's terms for that usage must be checked the same way before it is built.
+4. **`openrouter` connector, later.** Plain HTTP with an API key; the owner mentioned it as a possible addition. Cheap once the `Provider` trait exists.
 
 Either way the core sees one `Provider` trait (observation + persona + budget → `MessageIntent` with urgency), a connector is a configuration choice like a transport, `fake` stays for tests, and `disabled` keeps the system deterministic offline. Prompt and persona fixtures live in the repo; the connector binary and credentials never do.
 
@@ -79,7 +83,23 @@ Terse, factual, mostly numbers and short lines, Turkish by default. Speaks on pa
 
 ### 3.7 Inputs (what Neith watches)
 
-Not asked for yet, but M2's behaviours need something to observe besides manual `inject`: at minimum a clock (scheduler) and a local inbox folder. Later, feeds as `Source` adapters with their own privacy class (calendar, mail, RSS, GitHub, home sensors over MQTT). Decide per behaviour in M2.
+Owner answer (2026-10-31): a self-triggered heartbeat that knows the day and the weather, plus the owner's own messages through a dashboard. The owner is not yet sure what a "sentient I/O" system should ingest beyond that, so sources stay minimal: clock, weather, owner messages. Calendar, mail, GitHub, RSS and home sensors remain future `Source` adapters, decided per behaviour in M2 or later, each with its own privacy class.
+
+### 3.8 Owner dashboard
+
+The roadmap parks "dashboard, mobile app, remote access" and says `machinectl` delays the dashboard need. The owner's request is narrower than the parked item: a local page where they type a message and get the answer as a printed receipt or a phone call. That is `inject` with `source=owner` plus a reply behaviour, not an operations console. Proposal:
+
+- One page served by the core on the Compose network, reachable from the PC's browser (localhost / LAN only, no remote access, no authentication beyond network position, as the roadmap's POC rules allow). A text box, a channel choice (`print` or `call`, `call` greyed out until M5), and a list of recent owner messages with their outcome and suppression reason.
+- Owner-initiated messages bypass the communication budget and novelty checks (the owner asked), but the phone still obeys the night policy; at night a `call` reply falls back to `print` and says so.
+- Replies need the brain, so this lands in M2 as a fourth deliverable after the three roadmap behaviours and the provider fallback, not before M1-05/M1-06. The phone reply channel arrives with M5.
+
+### 3.9 Heartbeat
+
+The M2 scheduler is the heartbeat. Each tick carries date, weekday, time of day, quiet-hours state and a cached weather reading, so behaviours can speak about the day without the provider. Weather is the first external source and the owner authorized it: Open-Meteo is the candidate (free, no key, one HTTPS call per hour for one location, cached in SQLite, silent degradation when offline). The container currently has no need for outbound internet; the weather source and the connectors change that, so the Compose network policy must be stated in the M2 ADR.
+
+### 3.10 Provider usage tracing
+
+Owner answer (2026-10-31): no spending cap yet, but every provider call must be traceable. Plan: a `provider_calls` table (timestamp, connector, model, input/output tokens, reported cost, duration, outcome, event or behaviour id). `claude -p --output-format json` reports `usage` and `total_cost_usd`; `codex exec --json` reports token counts; OpenRouter reports usage and cost per response. `machinectl provider usage [--since 24h]` prints totals per connector and day. A daily cap stays as an optional config knob, default unlimited, so M2's "offline fallback" path is still exercised by tests.
 
 ## 4. Owner decisions (2026-10-31)
 
@@ -92,10 +112,16 @@ Not asked for yet, but M2's behaviours need something to observe besides manual 
 | Night policy | Configurable hours, not hard-coded. |
 | Harel phone | Has a caller-ID display, so FSK caller-ID from the HT802 can carry short text. |
 | Language | Turkish for everything the house hears and reads; English for code and docs. |
+| Claude plan | Max 5x. |
+| Connectors | `claude-code` (Hermes pattern, `claude -p`) first, `codex` second, OpenRouter possibly later; one `Provider` trait for all. The plan's API credits are a later option, not the first connector. |
+| Inputs | Self-triggered heartbeat that knows the day and the weather; owner messages from a local dashboard; nothing else until a behaviour needs it. |
+| Dashboard | Wanted: type a message, receive the answer as a print or a call. Narrow form of the roadmap's parked dashboard; proposed for M2 (3.8). |
+| Provider budget | No cap for now; trace tokens, cost and duration per call (3.10). |
 
 ## 5. Open questions for the owner
 
-1. **Which Claude plan** (Pro, Max 5x/20x, Ultra)? If Max or above, is a Console organization linked so the monthly API credits can be used (option 1 in 3.1)? That decides whether the connector is plain HTTP or a `claude -p` gateway.
-2. **Codex too, or Claude only for now?** A second connector is cheap once the gateway exists, but the OpenAI terms need the same check.
-3. **What should Neith watch first** (now that "subscriptions" means the brain, not the inputs): a clock and an inbox folder only, or also calendar, e-mail, GitHub, RSS, home sensors?
-4. **Provider budget:** how many provider calls per day is acceptable on the subscription before Neith falls back to deterministic behaviours?
+The four questions of the first draft (plan, Codex, inputs, budget) were answered on 2026-10-31 and are recorded in section 4. Still open:
+
+1. **Home location for the weather source** (city or coordinates; Open-Meteo needs latitude/longitude). Not stored in the repo; it goes in `.env` or the local config.
+2. **Which ChatGPT plan** backs the Codex CLI login (Plus or Pro)? It sets the usage ceiling the `codex` connector should expect.
+3. **Dashboard placement:** agree that it enters M2 as a fourth deliverable after the three behaviours, rather than becoming its own milestone?
