@@ -41,6 +41,8 @@ docker compose -f compose.yaml -f compose.printer.yaml up -d --build --wait
 docker compose exec -T neith machinectl instruments
 ```
 
+LAN instruments (network printers, the telephone adapter) live on an isolated host Ethernet network, `10.10.10.0/24`, served by `deploy/network/`; see [device network](docs/neith-device-network.md).
+
 Receipts for devices say `submitted`: the printer accepted the bytes; paper output is not confirmed. Failures are recorded with a code (`device_missing`, `paper_out`, `connection_refused`, `write_timeout`, ...) in `machinectl status` and are not retried automatically. M1 does not yet have crash-safe dispatch or output budgets: do not leave a physical printer configured unattended.
 
 ## Operate and verify

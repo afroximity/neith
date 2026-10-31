@@ -1,0 +1,14 @@
+[Unit]
+Description=Neith device LAN DHCP server (dnsmasq on enp129s0)
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/sbin/dnsmasq --test --conf-file=/etc/neith/dnsmasq-neith.conf
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --user=dnsmasq --pid-file= --conf-file=/etc/neith/dnsmasq-neith.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
