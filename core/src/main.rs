@@ -8,14 +8,17 @@ fn run() -> Result<()> {
     let command = args.first().map(String::as_str).unwrap_or("help");
     if command == "help" {
         println!("machinectl run | inject <json-file|-> | status | instruments | pause | resume | retry <event-id> | replay <event-id> | health");
+        println!("machinectl scenario run <file.yaml> [--preview] | scenario replay <name> | demo printer [--preview] [--wait <seconds>]");
+        println!("  --preview renders without storing or sending and prints the message text (owner command; status and logs never show it)");
         return Ok(());
     }
-    let expected = if matches!(command, "inject" | "retry" | "replay") {
-        2
-    } else {
-        1
+    let arguments_ok = match command {
+        "inject" | "retry" | "replay" => args.len() == 2,
+        // Subcommands and flags are checked by `neith_core::demo::command`.
+        "scenario" | "demo" => (2..=5).contains(&args.len()),
+        _ => args.len() == 1,
     };
-    ensure!(args.len() == expected, "invalid command arguments");
+    ensure!(arguments_ok, "invalid command arguments");
     let db = PathBuf::from(env::var("NEITH_DB").unwrap_or_else(|_| "var/state/neith.db".into()));
     let output = PathBuf::from(env::var("NEITH_OUTPUT").unwrap_or_else(|_| "var/output".into()));
     let config = PathBuf::from(
@@ -36,6 +39,10 @@ fn run() -> Result<()> {
         matches!(provider.as_str(), "disabled" | "fake"),
         "provider must be disabled or fake"
     );
+    if matches!(command, "scenario" | "demo") {
+        // Before `Core::open`: `--preview` must not create or touch the database.
+        return neith_core::demo::command(&args, &registry, provider == "fake", &db);
+    }
     let mut core = Core::open(&db)?;
     match command {
         "run" => {

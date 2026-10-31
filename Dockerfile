@@ -21,5 +21,6 @@ FROM debian:bookworm-slim@sha256:3783cc01769c7b2b1b83a5c5ad96c815348e28ed7da68e2
 COPY --from=development /app/target/release/machinectl /usr/local/bin/machinectl
 WORKDIR /app
 COPY patterns /app/patterns
+COPY scenarios /app/scenarios
 ENTRYPOINT ["machinectl"]
 CMD ["run"]

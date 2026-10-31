@@ -6,7 +6,9 @@ use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 use uuid::Uuid;
 
+pub mod demo;
 pub mod instruments;
+pub use demo::{preview, PreviewOutcome, Scenario};
 pub use instruments::{Instrument, Registry};
 
 #[derive(Debug, PartialEq)]
@@ -47,6 +49,24 @@ impl FakeProvider {
             text: observation.message.clone(),
             privacy,
         }
+    }
+}
+/// The request `Core::inject` stores (`delivery_id = event_id`); `demo::preview`
+/// renders the same one, so a preview is byte-identical to the later claim.
+pub fn delivery_request(event: &Event, fake_provider: bool) -> DeliveryRequest {
+    let intent = if fake_provider {
+        FakeProvider.intent(&event.payload, event.privacy)
+    } else {
+        MessageIntent {
+            text: event.payload.message.clone(),
+            privacy: event.privacy,
+        }
+    };
+    DeliveryRequest {
+        delivery_id: event.event_id,
+        event_id: event.event_id,
+        created_at: event.created_at,
+        intent,
     }
 }
 /// `DeviceError` codes known to occur before any payload byte reaches the device.
@@ -167,20 +187,7 @@ impl Core {
             Decision::Speak(class) => match registry.route(class) {
                 None => ("suppressed", unavailable_reason(class), None, None),
                 Some(instrument) => {
-                    let intent = if fake_provider {
-                        FakeProvider.intent(&event.payload, event.privacy)
-                    } else {
-                        MessageIntent {
-                            text: event.payload.message.clone(),
-                            privacy: event.privacy,
-                        }
-                    };
-                    let request = DeliveryRequest {
-                        delivery_id: event.event_id,
-                        event_id: event.event_id,
-                        created_at: event.created_at,
-                        intent,
-                    };
+                    let request = delivery_request(event, fake_provider);
                     (
                         "pending",
                         eligible_reason(class),
@@ -499,6 +506,23 @@ impl Core {
         )?;
         let age = Utc::now().timestamp() - heartbeat.parse::<i64>()?;
         Ok((0..=10).contains(&age))
+    }
+    /// SHA-256 (hex) and byte count of the payload rendered at claim, never its text.
+    /// `None` when the event is unknown or has not been claimed yet.
+    pub fn rendered_digest(&self, event_id: &str) -> Result<Option<(String, usize)>> {
+        let rendered: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT rendered FROM events WHERE event_id=?1",
+                [event_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(rendered) = rendered.flatten() else {
+            return Ok(None);
+        };
+        let payload: RenderedPayload = serde_json::from_str(&rendered)?;
+        Ok(Some((demo::sha256_hex(&payload.body), payload.body.len())))
     }
     /// Redacted status: event payloads, rendered text and source are never returned.
     pub fn status(&self) -> Result<Value> {

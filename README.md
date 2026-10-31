@@ -47,6 +47,18 @@ Receipts for devices say `submitted`: the printer accepted the bytes; paper outp
 
 Before the first start of a build with schema 2 (M1-05), keep a copy of the old database: `cp var/state/neith.db var/state/neith.db.schema1`. Older binaries refuse a schema-2 database; rollback is stop, restore the copy, start the old image.
 
+## Demo and scenarios
+
+```sh
+docker compose exec -T neith machinectl demo printer --preview           # render only: no database, no device
+docker compose exec -T neith machinectl demo printer --wait 30           # one fresh self-test slip, then its final state
+docker compose exec -T neith machinectl scenario run scenarios/printer_poc.yaml --preview
+docker compose exec -T neith machinectl scenario run scenarios/printer_poc.yaml
+docker compose exec -T neith machinectl scenario replay printer_poc      # by name from $NEITH_SCENARIOS (default scenarios/)
+```
+
+`--preview` runs the same policy, routing and rendering as delivery and prints the message text, byte count and SHA-256 without storing or sending anything. Unlike `status` and logs, preview output contains content: it is an owner command run on demand. `demo printer` uses a new event ID each run, so each run prints once; with `--wait <seconds>` it polls until the job is no longer pending and, when delivered, reports `same_content` by comparing the stored payload's hash with the preview. Scenario events have fixed IDs: the first run records them, later runs and `scenario replay` report them `deduplicated` and print nothing. A scenario file holds `name`, an optional `description` and 1–20 events in the [event contract](docs/event-contract.md) shape (max 64 KiB); see `scenarios/printer_poc.yaml`.
+
 ## Operate and verify
 
 ```sh

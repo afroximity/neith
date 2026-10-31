@@ -1,0 +1,20 @@
+# M1 printer proof of concept: one public slip. Fixed event IDs, so a second run
+# or `machinectl scenario replay printer_poc` deduplicates and prints nothing.
+#   machinectl scenario run scenarios/printer_poc.yaml --preview   # renders, stores nothing
+#   machinectl scenario run scenarios/printer_poc.yaml             # records the events
+#   machinectl scenario replay printer_poc                         # by name from $NEITH_SCENARIOS
+# Events use the Event contract (docs/event-contract.md); at most 20, file at most 64 KiB.
+name: printer_poc
+description: One public Turkish slip that exercises word wrap and the ğşıİ fallback.
+events:
+  - event_id: 5c3a9e1d-7b42-4f0e-9a61-0d2f8b9c4e17
+    schema_version: 1
+    event_type: observation.manual
+    created_at: "2026-10-31T12:00:00Z"
+    source: scenario.printer_poc
+    payload:
+      message: "Neith yazıcı denemesi: olay kaydedildi, politika konuşmaya karar verdi ve bu fiş yazıcıya yönlendirildi.\nİğneli şişte ılık ğ harfi: ğ ş ı İ Ğ Ş, ayrıca ü ö ç Ü Ö Ç."
+    thread_id: null
+    privacy: public
+    urgency: normal
+    delivery_state: pending
