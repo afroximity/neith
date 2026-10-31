@@ -108,3 +108,9 @@ Owner asked for a large batch with subagents. Specs written first (`docs/tasks/m
 ## 2026-10-31 — M2-08 accelerated-week simulation
 
 - Agent built `core/src/simulate.rs`, `scenarios/week_basic.yaml`, checker tests, acceptance step, README/architecture M2 docs (spec `docs/tasks/m2-08-week-simulation.md`). No core bugs found. Merged; `make check` 131 tests; acceptance two passes with the week; live container rerun: all four criteria true. Live stack rebuilt and running (printer delivery disabled).
+
+## 2026-10-31 — Phone milestone batch 1 merged; first call through Neith
+
+- Owner merged M4 and M5 (hardware already present). Agent T built `deploy/telephony/` from the spike (ADR 009); agent C the core call channel (ADR 010). Both merged cleanly; `make check` 151 tests.
+- Live: `scripts/init.sh` added `NEITH_AMI_SECRET`/`NEITH_LAB_SIP_PASSWORD` to `.env`; spike stopped; telephony service up, `health` → `ht802-1` registered, engine piper; `phone-1` added to `config/instruments.toml`; stack rebuilt; `probe phone-1` ready. `machinectl call phone-1 … --urgent --wait 120` → answered (ring 2363 ms, talk 6408 ms, audio 6109 ms). Delivery disabled again.
+- Owner decisions: async inbound (hang-up ends the message, `#` optional, keys `9`/`0`), no live conversation, keep raw recorded audio; music-by-phone idea in the behaviour backlog.
