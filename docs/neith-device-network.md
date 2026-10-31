@@ -164,6 +164,20 @@ Facts for M4/M5 design:
 
 M4 still owns the real design (TTS pipeline, call lifecycle, fixtures, tests); the spike only proves the hardware path and the HT802 parameter map.
 
+### 9.2 Telephony service (M4+M5 batch 1, ADR 009)
+
+`deploy/telephony/` replaces the spike at integration (same host-network layout; stop the spike first, both want `10.10.10.1:5060` and `127.0.0.1:5038`). Listeners on the host:
+
+| Socket | Bound to | Purpose |
+| --- | --- | --- |
+| UDP 5060 (`NEITH_SIP_LAN_BIND`) | `10.10.10.1` only | SIP for `ht802-1` (HT802 FXS1, unchanged settings) |
+| UDP 5060 (`NEITH_SIP_LO_BIND`) | `127.0.0.1` only | SIP for `lab-1` (softphone test double) |
+| UDP 10000-10100 | endpoint media address (`10.10.10.1` or `127.0.0.1`) | RTP, per call |
+| TCP 5038 (`NEITH_AMI_PORT`) | `127.0.0.1` only | AMI, user `neith`, `NEITH_AMI_SECRET` |
+| `var/run/telephony.sock` | Unix socket, 0600, `NEITH_UID` | Neith core → `neith-telephony` |
+
+Never `0.0.0.0` for SIP (the entrypoint refuses it). pjproject's DNS resolver also holds two UDP client sockets on random ephemeral ports (spike too); they only take replies to its own queries. The HT802 needs no change: it keeps registering to `10.10.10.1:5060` with `ht802-1` / `NEITH_SIP_PASSWORD`. The softphone lab (`deploy/telephony/lab/run-lab.sh`) runs with the LAN transport disabled on other ports (5160/5138/...), so it can run next to the spike or the production service and can never ring the Harel phone.
+
 ## 10. Troubleshooting
 
 | Symptom | Check |

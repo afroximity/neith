@@ -1,0 +1,30 @@
+# Neith telephony service (ADR 009). Run from the repo root:
+#   docker compose --env-file .env -f deploy/telephony/compose.yaml up -d --build
+# Host network: the HT802 on the device LAN must reach SIP/RTP on 10.10.10.1 directly.
+# SIP binds 10.10.10.1:5060 (ht802-1) and 127.0.0.1:5060 (lab-1) only; AMI 127.0.0.1:5038
+# only. The core talks to the daemon through var/run/telephony.sock (mode 0600, NEITH_UID).
+# Stop the spike first (deploy/pbx-spike): both want 10.10.10.1:5060 and 127.0.0.1:5038.
+name: neith-telephony
+services:
+  telephony:
+    build: .
+    image: neith-telephony:latest
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      NEITH_AMI_SECRET: "${NEITH_AMI_SECRET:?set NEITH_AMI_SECRET in .env (openssl rand -hex 24)}"
+      NEITH_SIP_PASSWORD: "${NEITH_SIP_PASSWORD:?set in .env}"
+      NEITH_LAB_SIP_PASSWORD: "${NEITH_LAB_SIP_PASSWORD:-}"
+      NEITH_SIP_LAN_BIND: "${NEITH_SIP_LAN_BIND:-10.10.10.1:5060}"
+      NEITH_SIP_LO_BIND: "${NEITH_SIP_LO_BIND:-127.0.0.1:5060}"
+      NEITH_AMI_PORT: "${NEITH_AMI_PORT:-5038}"
+      NEITH_RTP_START: "${NEITH_RTP_START:-10000}"
+      NEITH_RTP_END: "${NEITH_RTP_END:-10100}"
+      NEITH_UID: "${NEITH_UID:?set in .env}"
+      NEITH_GID: "${NEITH_GID:?set in .env}"
+    volumes:
+      - ../../var/run:/run/neith
+      - astdb:/var/lib/neith-astdb
+    stop_grace_period: 5s
+volumes:
+  astdb:

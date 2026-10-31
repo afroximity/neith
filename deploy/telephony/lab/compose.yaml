@@ -1,0 +1,40 @@
+# Softphone lab: the telephony service bound to loopback only (no device-LAN transport and
+# no ht802-1 endpoint, so the Harel phone can never be called from here) plus a baresip
+# softphone registered as lab-1. Driven by run-lab.sh, which sets every variable below and
+# a unique Compose project name.
+services:
+  telephony:
+    build: ..
+    image: neith-telephony:lab
+    network_mode: host
+    environment:
+      NEITH_AMI_SECRET: "${LAB_AMI_SECRET:?}"
+      NEITH_LAB_SIP_PASSWORD: "${LAB_SIP_PASSWORD:?}"
+      NEITH_SIP_PASSWORD: ""
+      NEITH_SIP_LAN_BIND: ""
+      NEITH_SIP_LO_BIND: "127.0.0.1:${LAB_SIP_PORT:?}"
+      NEITH_AMI_PORT: "${LAB_AMI_PORT:?}"
+      NEITH_RTP_START: "${LAB_RTP_START:?}"
+      NEITH_RTP_END: "${LAB_RTP_END:?}"
+      NEITH_UID: "${LAB_UID:?}"
+      NEITH_GID: "${LAB_GID:?}"
+    volumes:
+      - "${LAB_RUN_DIR:?}:/run/neith"
+    stop_grace_period: 3s
+  softphone:
+    build: .
+    image: neith-telephony-softphone:lab
+    network_mode: host
+    user: "${LAB_UID}:${LAB_GID}"
+    environment:
+      NEITH_LAB_MODE: "${LAB_MODE:-answer}"
+      NEITH_LAB_ANSWER_DELAY_S: "${LAB_ANSWER_DELAY_S:-2}"
+      NEITH_LAB_HANGUP_AFTER_S: "${LAB_HANGUP_AFTER_S:-1.5}"
+      NEITH_LAB_SIP_PASSWORD: "${LAB_SIP_PASSWORD:?}"
+      NEITH_LAB_REGISTRAR: "127.0.0.1:${LAB_SIP_PORT:?}"
+      NEITH_LAB_SIP_LISTEN: "127.0.0.1:${LAB_PHONE_SIP_PORT:?}"
+      NEITH_LAB_CTRL: "127.0.0.1:${LAB_PHONE_CTRL_PORT:?}"
+      NEITH_LAB_RTP_PORTS: "${LAB_PHONE_RTP_PORTS:?}"
+    volumes:
+      - "${LAB_RECORDINGS_DIR:?}:/recordings"
+    stop_grace_period: 2s

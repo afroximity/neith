@@ -1,0 +1,92 @@
+"""Audio regression test: the real pipeline (Piper fahrettin-medium + sox, pinned in the
+image) must reproduce the recorded fixture byte for byte.
+
+Runs inside the telephony image (lab/run-lab.sh does this):
+  docker run --rm --entrypoint python3 -w /opt/neith-telephony neith-telephony:lab \
+    -m unittest discover -s tests -p test_audio.py
+Skipped where Piper, the voice or sox are missing (e.g. on the host).
+
+Decision (ADR 009): byte-identical, not tolerance-based. Piper with noise_scale = 0 and
+noise_w = 0 plus sox -R -D (repeatable, no dither) gave identical bytes across runs and with
+1 or 20 CPUs. On a mismatch the failure message also reports the envelope correlation, so a
+toolchain change that only shifts rounding is easy to tell from a real regression;
+regenerate the fixture deliberately (README) after reviewing such a change.
+"""
+
+import hashlib
+import importlib.util
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import audiocheck  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location(
+    "telephony", os.path.join(HERE, "..", "neith-telephony.py"))
+tel = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(tel)
+
+FIXTURE = os.path.join(HERE, "fixtures", "merhaba-robot-1.wav")
+FIXTURE_TEXT = "Merhaba Oğuzhan. Ben Neith. Saat dokuz, hava açık."
+FIXTURE_PRESET = "robot-1"
+FIXTURE_PRE_SILENCE_MS = 1200
+PIPER = "/opt/piper/piper"
+VOICE = "/opt/neith-voice/voice.onnx"
+
+
+def sha(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+@unittest.skipUnless(os.access(PIPER, os.X_OK) and os.path.isfile(VOICE)
+                     and shutil.which("sox"), "Piper/voice/sox not installed (run in image)")
+class AudioRegression(unittest.TestCase):
+    def render(self, out, **kw):
+        engines = tel.Engines(piper=PIPER, voice=VOICE)
+        return tel.render(engines, kw.get("text", FIXTURE_TEXT), kw.get("preset", FIXTURE_PRESET),
+                          kw.get("pre", FIXTURE_PRE_SILENCE_MS), out)
+
+    def test_fixture_byte_identical(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out.wav")
+            info = self.render(out)
+            self.assertEqual(info["engine"], "piper")
+            if sha(out) != sha(FIXTURE):
+                result = audiocheck.compare(FIXTURE, out, FIXTURE_PRE_SILENCE_MS, 0.98)
+                self.fail(f"pipeline output differs from fixture; envelope check: {result}")
+
+    def test_format_and_silence(self):
+        rate, samples = audiocheck.read_wav(FIXTURE)
+        self.assertEqual(rate, 8000)
+        env = audiocheck.envelope(rate, samples)
+        self.assertGreaterEqual(audiocheck.leading_quiet_ms(env), FIXTURE_PRE_SILENCE_MS - 20)
+        peak = max(abs(s) for s in samples)
+        self.assertAlmostEqual(peak, 10 ** (-3 / 20), delta=0.02)  # normalized to -3 dBFS
+
+    def test_presets_differ_and_are_repeatable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hashes = {}
+            for preset in sorted(tel.PRESETS):
+                a, b = os.path.join(tmp, preset + "a.wav"), os.path.join(tmp, preset + "b.wav")
+                self.render(a, text="Merhaba.", preset=preset, pre=0)
+                self.render(b, text="Merhaba.", preset=preset, pre=0)
+                self.assertEqual(sha(a), sha(b), preset)
+                hashes[preset] = sha(a)
+            self.assertEqual(len(set(hashes.values())), len(hashes))
+
+    def test_espeak_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "e.wav")
+            engines = tel.Engines(piper="/nonexistent/piper", voice=VOICE)
+            info = tel.render(engines, "Merhaba.", "plain", 0, out)
+            self.assertEqual(info["engine"], "espeak")
+            self.assertGreater(info["ms"], 200)
+
+
+if __name__ == "__main__":
+    unittest.main()
