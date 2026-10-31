@@ -104,3 +104,7 @@ Owner asked for a large batch with subagents. Specs written first (`docs/tasks/m
 
 - Agents D (wiring, episodes/retention, behaviours, schema 5, ADR 008) and F (dashboard) merged; `main.rs` help conflict resolved; dashboard Compose service now leaves `NEITH_PROVIDER` empty like the worker. `make check` 128 tests; acceptance two passes.
 - Live: installed user unit `neith-provider-gateway`; `config/neith.toml` (untracked) with `connector = "claude-code"`; `.env` `NEITH_PROVIDER=claude-code`; backup `var/state/neith.db.schema3`; `up --build` → schema 5, weather fetched. Dashboard POST → `73ac9e38-…` composed (claude-opus-5-5, 2.1 s) and printed; the daily summary catch-up also printed (3.9 s). Delivery disabled again; stack left running.
+
+## 2026-10-31 — M2-08 accelerated-week simulation
+
+- Agent built `core/src/simulate.rs`, `scenarios/week_basic.yaml`, checker tests, acceptance step, README/architecture M2 docs (spec `docs/tasks/m2-08-week-simulation.md`). No core bugs found. Merged; `make check` 131 tests; acceptance two passes with the week; live container rerun: all four criteria true. Live stack rebuilt and running (printer delivery disabled).
