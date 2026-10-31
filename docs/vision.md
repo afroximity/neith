@@ -121,8 +121,18 @@ Owner answer (2026-10-31): no spending cap yet, but every provider call must be 
 | Weather location | Home coordinates stored in the untracked `.env` as `NEITH_HOME_LAT` / `NEITH_HOME_LON`; never in the repo. |
 | Dashboard placement | Accepted as an M2 fourth deliverable (3.8). |
 | Priority | Reach the telephone PoC quickly, without skipping the printer milestone work. |
+| Phone interaction (2026-10-31) | **Async, not live conversation.** Lift the handset → click, line hiss, Neith listens → speak → **hanging up ends the message** (`#` optional). Neith never answers on that call. Keys: `9` = "I need an answer" (reply guaranteed eventually, within the envelope), `0` = "just remember". A live conversation (level 3) is out of scope; the button menu and async voice (levels 1–2) are in. |
+| Reply decision (2026-10-31) | Three layers: deterministic envelope (quiet hours, budgets, gate, pause) → LLM disposition (channel print/call/none, delay soon/hours/tomorrow/when relevant, register plain/cryptic/one line, optional hook into later behaviours) → seeded dice (actual delay, rare silence, days-later references), seed and roll in the audit log. Unpredictable to the owner, explainable in `machinectl explain`. Tone: unpredictable, ominous, a little eerie; callbacks with long silence after pick-up, no greeting or goodbye. |
 | Device faults by phone | Owner idea (2026-10-31, during the paper-out drill): when the printer runs out of paper (or another instrument faults), Neith calls and says so. Fits M5: a fault on one instrument (`paper_out` from the pre-flight or `probe`) becomes an operational event routed to another channel (phone), under the night policy and a cooldown so one empty roll is one call. Needs a periodic `probe` health check, not only failed sends. |
 
 ## 5. Open questions for the owner
 
 All questions so far were answered on 2026-10-31 and are recorded in section 4. The owner also asked for the fastest honest path to the telephone PoC without skipping printer work; the proposed milestone order is in `docs/progress.md`.
+
+## 6. Behaviour backlog (owner ideas, not scheduled)
+
+The owner plans to add many small behaviours over time; each is one behaviour module on the M2 pattern (deterministic trigger, envelope from policy, provider only for wording), so none should need core changes.
+
+- **Music by phone (2026-10-31):** Neith calls, plays a short piece of music over the line (8 kHz phone audio suits the retro tone), then asks "Nasıl, beğendin mi?"; the answer comes by key (`1` yes, `2` no) or voice, and goes into memory as taste, which shapes later picks. Source idea: `yt-dlp`. Note: downloading from YouTube is against its terms even for personal use; alternatives are the owner's local library, Free Music Archive/Jamendo (CC-licensed) or internet radio. Decide when the behaviour is built.
+- **Printer/instrument faults by phone** (above): minor, one behaviour among many.
+
