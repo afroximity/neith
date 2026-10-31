@@ -6,6 +6,7 @@
 //! the printer is offline, then prints it whenever it recovers. Before writing the
 //! body, `send` asks `DLE EOT 1..4` on the same connection and refuses to send unless
 //! the printer can print now. Every pre-flight failure happens before a payload byte.
+//! `probe` runs the same queries and decode and never sends a payload (M1-08).
 use anyhow::Result;
 use chrono::Utc;
 use neith_contracts::*;
@@ -52,28 +53,80 @@ fn decode_status(r: [u8; 4]) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn preflight(stream: &mut TcpStream, timeout: Duration) -> Result<()> {
+/// Decoded `DLE EOT 1..4` bits for `probe`'s detail (ESC/POS real-time status).
+fn status_flags(r: [u8; 4]) -> serde_json::Value {
+    let bit = |i: usize, mask: u8| r[i] & mask != 0;
+    serde_json::json!({
+        "offline": bit(0, 0x08),
+        "cover_open": bit(1, 0x04),
+        "paper_feed_button": bit(1, 0x08),
+        "stopped_by_paper_end": bit(1, 0x20),
+        "error_occurred": bit(1, 0x40),
+        "recoverable_error": bit(2, 0x04),
+        "autocutter_error": bit(2, 0x08),
+        "unrecoverable_error": bit(2, 0x20),
+        "auto_recoverable_error": bit(2, 0x40),
+        "error": bit(2, 0x6c),
+        "paper_near_end": bit(3, 0x0c),
+        "paper_out": bit(3, 0x60),
+    })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Asks `DLE EOT 1..4` and reads one byte each; writes nothing else. Every byte read
+/// is appended to `seen`, so a failed exchange can still be reported.
+fn query_status(
+    stream: &mut TcpStream,
+    timeout: Duration,
+    seen: &mut Vec<u8>,
+) -> Result<[u8; 4], &'static str> {
     stream
         .set_read_timeout(Some(timeout))
-        .map_err(|_| fail("device_unreachable"))?;
+        .map_err(|_| "device_unreachable")?;
     let mut reply = [0u8; 4];
     for (n, slot) in (1u8..=4).zip(reply.iter_mut()) {
         stream
             .write_all(&[0x10, 0x04, n])
-            .map_err(|_| fail("device_unreachable"))?;
+            .map_err(|_| "device_unreachable")?;
         let mut byte = [0u8; 1];
         stream.read_exact(&mut byte).map_err(|e| match e.kind() {
             ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::UnexpectedEof => {
-                fail("status_timeout")
+                "status_timeout"
             }
-            _ => fail("device_unreachable"),
+            _ => "device_unreachable",
         })?;
+        seen.push(byte[0]);
         if !is_status_byte(byte[0]) {
-            return Err(fail("status_invalid"));
+            return Err("status_invalid");
         }
         *slot = byte[0];
     }
-    decode_status(reply).map_err(fail)
+    Ok(reply)
+}
+
+impl TcpRaw {
+    fn connect(&self) -> Result<TcpStream, &'static str> {
+        let addr = (self.host.as_str(), self.port)
+            .to_socket_addrs()
+            .map_err(|_| "host_unresolved")?
+            .next()
+            .ok_or("host_unresolved")?;
+        let stream =
+            TcpStream::connect_timeout(&addr, self.connect_timeout).map_err(|e| {
+                match e.kind() {
+                    ErrorKind::ConnectionRefused => "connection_refused",
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock => "connect_timeout",
+                    _ => "device_unreachable",
+                }
+            })?;
+        stream
+            .set_write_timeout(Some(self.write_timeout))
+            .map_err(|_| "device_unreachable")?;
+        Ok(stream)
+    }
 }
 
 impl Transport for TcpRaw {
@@ -85,23 +138,10 @@ impl Transport for TcpRaw {
     }
     fn send(&self, job: Job<'_>, payload: &RenderedPayload) -> Result<DeliveryReceipt> {
         let started_at = Utc::now();
-        let addr = (self.host.as_str(), self.port)
-            .to_socket_addrs()
-            .map_err(|_| fail("host_unresolved"))?
-            .next()
-            .ok_or_else(|| fail("host_unresolved"))?;
-        let mut stream = TcpStream::connect_timeout(&addr, self.connect_timeout).map_err(|e| {
-            match e.kind() {
-                ErrorKind::ConnectionRefused => fail("connection_refused"),
-                ErrorKind::TimedOut | ErrorKind::WouldBlock => fail("connect_timeout"),
-                _ => fail("device_unreachable"),
-            }
-        })?;
-        stream
-            .set_write_timeout(Some(self.write_timeout))
-            .map_err(|_| fail("device_unreachable"))?;
+        let mut stream = self.connect().map_err(fail)?;
         if self.preflight {
-            preflight(&mut stream, self.status_timeout)?;
+            let reply = query_status(&mut stream, self.status_timeout, &mut Vec::new());
+            reply.and_then(decode_status).map_err(fail)?;
         }
         stream
             .write_all(&payload.body)
@@ -123,6 +163,22 @@ impl Transport for TcpRaw {
             result: AckLevel::Submitted,
             artifact: None,
         })
+    }
+    /// The pre-flight alone (also when `preflight = false`): the four `DLE EOT n`
+    /// queries, then the connection is dropped without a payload or half-close.
+    fn probe(&self) -> Result<DeviceStatus> {
+        let mut stream = match self.connect() {
+            Ok(s) => s,
+            Err(code) => return Ok(DeviceStatus::new(Err(code), serde_json::Value::Null)),
+        };
+        let mut seen = Vec::new();
+        let reply = query_status(&mut stream, self.status_timeout, &mut seen);
+        drop(stream);
+        let flags = reply.map_or(serde_json::Value::Null, status_flags);
+        Ok(DeviceStatus::new(
+            reply.and_then(decode_status),
+            serde_json::json!({"bytes": hex(&seen), "flags": flags}),
+        ))
     }
 }
 
@@ -167,21 +223,24 @@ mod tests {
         }
     }
 
-    /// Answers each `DLE EOT n` with `reply[n-1]` (or stays silent for `None`) and
-    /// returns every other byte it received, i.e. the job body.
-    fn responder(reply: Option<[u8; 4]>) -> (u16, std::thread::JoinHandle<Vec<u8>>) {
+    /// `(every byte received, every non-query byte i.e. the job body)`.
+    type Received = std::thread::JoinHandle<(Vec<u8>, Vec<u8>)>;
+
+    /// Answers each `DLE EOT n` with `reply[n-1]` (or stays silent for `None`).
+    fn responder(reply: Option<[u8; 4]>) -> (u16, Received) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let (mut got, mut body) = (Vec::new(), Vec::new());
+            let (mut raw, mut got, mut body) = (Vec::new(), Vec::new(), Vec::new());
             let mut buf = [0u8; 4096];
             loop {
                 let n = match s.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
+                raw.extend_from_slice(&buf[..n]);
                 got.extend_from_slice(&buf[..n]);
                 while !got.is_empty() {
                     if got[0] == 0x10 && got.len() >= 3 && got[1] == 0x04 {
@@ -199,7 +258,7 @@ mod tests {
                 }
             }
             body.extend(got);
-            body
+            (raw, body)
         });
         (port, server)
     }
@@ -285,11 +344,11 @@ mod tests {
             match expect {
                 None => {
                     assert_eq!(r.unwrap().result, AckLevel::Submitted);
-                    assert_eq!(server.join().unwrap(), body, "{reply:02x?}");
+                    assert_eq!(server.join().unwrap().1, body, "{reply:02x?}");
                 }
                 Some(c) => {
                     assert_eq!(code(r), c, "{reply:02x?}");
-                    assert!(server.join().unwrap().is_empty(), "{reply:02x?}");
+                    assert!(server.join().unwrap().1.is_empty(), "{reply:02x?}");
                 }
             }
         }
@@ -303,13 +362,86 @@ mod tests {
         let r = checked(port).send(job(&req), &payload(vec![b'x']));
         assert_eq!(code(r), "status_timeout");
         assert!(start.elapsed() < Duration::from_millis(1500));
-        assert!(server.join().unwrap().is_empty());
+        assert!(server.join().unwrap().1.is_empty());
 
         // Without pre-flight, nothing but the body goes on the wire.
         let (port, server) = responder(None);
         transport(port, 1000)
             .send(job(&req), &payload(b"\x1b@x".to_vec()))
             .unwrap();
-        assert_eq!(server.join().unwrap(), b"\x1b@x");
+        assert_eq!(server.join().unwrap().1, b"\x1b@x");
+    }
+
+    const QUERIES: [u8; 12] = [0x10, 0x04, 1, 0x10, 0x04, 2, 0x10, 0x04, 3, 0x10, 0x04, 4];
+
+    #[test]
+    fn probe_reports_status_and_sends_only_the_queries() {
+        for (reply, expect, flag) in [
+            ([0x16, 0x12, 0x12, 0x12], None, None),
+            ([0x16, 0x12, 0x12, 0x1e], None, Some("paper_near_end")),
+            (
+                [0x1e, 0x12, 0x12, 0x12],
+                Some("printer_offline"),
+                Some("offline"),
+            ),
+            (
+                [0x16, 0x16, 0x12, 0x12],
+                Some("cover_open"),
+                Some("cover_open"),
+            ),
+            (
+                [0x16, 0x12, 0x12, 0x72],
+                Some("paper_out"),
+                Some("paper_out"),
+            ),
+            (
+                [0x16, 0x12, 0x52, 0x12],
+                Some("printer_error"),
+                Some("error"),
+            ),
+        ] {
+            let (port, server) = responder(Some(reply));
+            // Pre-flight off in the config does not disable the probe.
+            let s = transport(port, 1000).probe().unwrap();
+            assert_eq!(s.ready, expect.is_none(), "{reply:02x?}");
+            assert_eq!(s.code, expect, "{reply:02x?}");
+            assert_eq!(s.detail["bytes"], hex(&reply));
+            let flags = s.detail["flags"].as_object().unwrap();
+            let set: Vec<&str> = flags
+                .iter()
+                .filter(|(_, v)| v.as_bool().unwrap())
+                .map(|(k, _)| k.as_str())
+                .collect();
+            match flag {
+                None => assert!(set.is_empty(), "{set:?}"),
+                Some(f) => assert!(set.contains(&f), "{reply:02x?} {set:?}"),
+            }
+            let (raw, body) = server.join().unwrap();
+            assert_eq!(raw, QUERIES, "{reply:02x?}");
+            assert!(body.is_empty());
+        }
+
+        let (port, server) = responder(Some([0x00, 0x12, 0x12, 0x12]));
+        let s = checked(port).probe().unwrap();
+        assert_eq!(s.code, Some("status_invalid"));
+        assert_eq!(s.detail["bytes"], "00");
+        assert!(s.detail["flags"].is_null());
+        assert_eq!(server.join().unwrap().0, QUERIES[..3]);
+
+        let (port, server) = responder(None);
+        let start = Instant::now();
+        let s = checked(port).probe().unwrap();
+        assert!(!s.ready);
+        assert_eq!(s.code, Some("status_timeout"));
+        assert!(start.elapsed() < Duration::from_millis(1500));
+        assert_eq!(server.join().unwrap().0, QUERIES[..3]);
+
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let s = checked(port).probe().unwrap();
+        assert_eq!(s.code, Some("connection_refused"));
+        assert!(s.detail.is_null());
     }
 }

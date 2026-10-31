@@ -701,6 +701,62 @@ fn preflight_blocks_the_send_until_the_printer_recovers() {
     assert!(!core.tick(&registry).unwrap());
 }
 
+// ---- M1-08: read-only probe (`machinectl probe <id>`) ----
+
+#[test]
+fn probe_reports_device_status_without_printing_or_a_database() {
+    let dir = TempDir::new().unwrap();
+    let reply = Arc::new(Mutex::new([0x16, 0x12, 0x12, 0x12]));
+    let (port, bodies) = status_responder(reply.clone());
+    let registry = tcp_registry(port, dir.path());
+    let printer = registry.get("printer-1").unwrap();
+    let wait = Duration::from_secs(5);
+
+    let report = printer.probe_report().unwrap();
+    assert_eq!(report["action"], "probe");
+    assert_eq!(report["instrument"], "printer-1");
+    assert_eq!(report["transport"], "tcp-raw");
+    assert_eq!(report["ready"], true);
+    assert!(report["code"].is_null());
+    assert_eq!(report["detail"]["bytes"], "16121212");
+    assert!(bodies.recv_timeout(wait).unwrap().is_empty());
+
+    *reply.lock().unwrap() = [0x16, 0x12, 0x12, 0x72]; // paper out
+    let status = printer.probe().unwrap();
+    assert!(!status.ready);
+    assert_eq!(status.code, Some("paper_out"));
+    assert_eq!(status.detail["flags"]["paper_out"], true);
+    assert!(bodies.recv_timeout(wait).unwrap().is_empty());
+    assert!(registry.get("printer-2").is_none());
+
+    let report = usb_missing(dir.path())
+        .get("printer-1")
+        .unwrap()
+        .probe_report()
+        .unwrap();
+    assert_eq!(report["transport"], "usb-lp");
+    assert_eq!(report["code"], "device_missing");
+
+    // The simulator's output directory does not exist until the first delivery.
+    let sim = Registry::simulator(&dir.path().join("output"));
+    let status = sim.get("simulated-printer-1").unwrap().probe().unwrap();
+    assert_eq!(status.code, Some("output_missing"));
+    fs::create_dir(dir.path().join("output")).unwrap();
+    assert!(
+        sim.get("simulated-printer-1")
+            .unwrap()
+            .probe()
+            .unwrap()
+            .ready
+    );
+    // Nothing above opened or created a database.
+    assert!(fs::read_dir(dir.path()).unwrap().all(|e| !e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .contains(".db")));
+}
+
 #[test]
 fn replay_and_retry_follow_the_state_rules() {
     let (dir, mut core, printer) = setup();

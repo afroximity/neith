@@ -7,7 +7,21 @@ fn run() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("help");
     if command == "help" {
-        println!("machinectl run | inject <json-file|-> | status | instruments | pause | resume | retry <event-id> | replay <event-id> | health");
+        println!("machinectl run | inject <json-file|-> | status | instruments | probe <instrument-id> | pause | resume | retry <event-id> | replay <event-id> | health");
+        return Ok(());
+    }
+    if command == "probe" {
+        // Device status only, no database: works beside a running worker. Exit 0
+        // even when not ready; the JSON is the report.
+        ensure!(args.len() == 2, "invalid command arguments");
+        let output = env::var("NEITH_OUTPUT").unwrap_or_else(|_| "var/output".into());
+        let config =
+            env::var("NEITH_INSTRUMENTS").unwrap_or_else(|_| "config/instruments.toml".into());
+        let (registry, _) = Registry::load(&PathBuf::from(config), &PathBuf::from(output))?;
+        let instrument = registry
+            .get(&args[1])
+            .ok_or_else(|| anyhow::anyhow!("unknown instrument ID"))?;
+        println!("{}", instrument.probe_report()?);
         return Ok(());
     }
     let expected = if matches!(command, "inject" | "retry" | "replay") {

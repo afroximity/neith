@@ -41,9 +41,18 @@ docker compose -f compose.yaml -f compose.printer.yaml up -d --build --wait
 docker compose exec -T neith machinectl instruments
 ```
 
+To ask a device for its status without printing (no database access, safe beside the running worker; exit code 0 even when the device is not ready):
+
+```sh
+docker compose exec -T neith machinectl probe printer-1
+# {"action":"probe","instrument":"printer-1","transport":"tcp-raw","ready":false,"code":"paper_out","detail":{"bytes":"16121272","flags":{...}}}
+```
+
+The operator drills for pause, paper out, cover open, cable/power pull and a crash mid-send are in [docs/drills/m1-physical-drills.md](docs/drills/m1-physical-drills.md).
+
 LAN instruments (network printers, the telephone adapter) live on an isolated host Ethernet network, `10.10.10.0/24`, served by `deploy/network/`; see [device network](docs/neith-device-network.md).
 
-Receipts for devices say `submitted`: the printer accepted the bytes; paper output is not confirmed. Before sending, `tcp-raw` asks the printer for its status (`DLE EOT`) and refuses to send when it is offline, the cover is open, the paper is out or it reports an error. Failures are recorded with a code (`device_missing`, `cover_open`, `paper_out`, `connection_refused`, `write_timeout`, ...) in `machinectl status`. Failures known to happen before any byte reaches the device are retried automatically twice (after 15 s and 60 s); all others are terminal. A job interrupted mid-send by a crash becomes a `dead_letter` at the next start and is never resent automatically ([ADR 004](docs/decisions/004-crash-safe-dispatch.md)). M1 does not yet have per-instrument enable or output budgets: do not leave a physical printer configured unattended.
+Receipts for devices say `submitted`: the printer accepted the bytes; paper output is not confirmed. Before sending, `tcp-raw` asks the printer for its status (`DLE EOT`) and `usb-lp` reads `LPGETSTATUS`; both refuse to send when the printer is offline, the cover is open, the paper is out or it reports an error. Failures are recorded with a code (`device_missing`, `cover_open`, `paper_out`, `connection_refused`, `write_timeout`, ...) in `machinectl status`. Failures known to happen before any byte reaches the device are retried automatically twice (after 15 s and 60 s); all others are terminal. A job interrupted mid-send by a crash becomes a `dead_letter` at the next start and is never resent automatically ([ADR 004](docs/decisions/004-crash-safe-dispatch.md)). M1 does not yet have per-instrument enable or output budgets: do not leave a physical printer configured unattended.
 
 Before the first start of a build with schema 2 (M1-05), keep a copy of the old database: `cp var/state/neith.db var/state/neith.db.schema1`. Older binaries refuse a schema-2 database; rollback is stop, restore the copy, start the old image.
 

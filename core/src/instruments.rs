@@ -208,6 +208,17 @@ impl Instrument {
             payload,
         )
     }
+    /// Read-only device status: never sends a payload and needs no database.
+    pub fn probe(&self) -> Result<DeviceStatus> {
+        self.transport.probe()
+    }
+    /// The `machinectl probe` report.
+    pub fn probe_report(&self) -> Result<Value> {
+        let s = self.probe()?;
+        Ok(json!({"action": "probe", "instrument": self.id,
+                  "transport": self.transport.kind(), "ready": s.ready,
+                  "code": s.code, "detail": s.detail}))
+    }
     fn describe(&self) -> Value {
         json!({"id": self.id, "channel_class": self.channel_class.as_str(),
                "driver": self.driver.kind(), "transport": self.transport.kind()})

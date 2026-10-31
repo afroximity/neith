@@ -48,6 +48,8 @@ If the process dies while a row is `dispatching`, the bytes may or may not have 
 
 Pause holds the next claim; a job already `dispatching` completes. Pause does not cancel already published artifacts.
 
+**Probe (M1-08).** `Transport::probe` asks a device whether it could print now without sending a payload byte (tcp-raw: the pre-flight's `DLE EOT 1..4` only; usb-lp: `LPGETSTATUS`; file: output directory writable). `machinectl probe <instrument-id>` builds the registry from config and calls it through `Instrument::probe`; it never opens the database, so it is outside the dispatch state machine and safe while the worker runs. See ADR 004 "Probe and USB pre-flight".
+
 **Restore note (schema 2).** The first `machinectl run` after M1-05 rewrites `var/state/neith.db` to schema 2 and an older binary refuses it. Copy `var/state/neith.db` to `var/state/neith.db.schema1` before starting the new image; rollback = stop the stack, restore the copy, start the old image.
 
 The simulator writes and fsyncs a staging directory, fsyncs text and receipt, atomically renames the directory, and fsyncs the output parent. It returns an existing receipt only after matching IDs and content. A stale partial staging directory is recreated on retry. Only one worker sends a given job (the claim fences it); the adapter is not an independent multiwriter service. A committed directory without a committed database result is reused after restart. Corrupt/conflicting artifacts fail closed rather than printing again. A worker killed mid-send leaves the row `dispatching`, which becomes a dead letter at the next start; a replay uses a new delivery ID and so a new artifact directory.
