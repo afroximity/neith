@@ -1,0 +1,12 @@
+[Unit]
+Description=Neith device LAN forward guard (iptables DOCKER-USER rule)
+After=docker.service network-online.target
+Wants=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/etc/neith/neith-forward-guard.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

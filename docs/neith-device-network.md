@@ -63,7 +63,7 @@ No VPN, WireGuard or Tailscale interfaces on this PC, so 10.10.10.0/24 has no co
 | HT802 services | tcp/22 (dropbear SSH 2025.88), tcp/80 (redirects to HTTPS), tcp/443 (lighttpd 1.4.69, Vue web UI built 2026-02-04) |
 | From containers | A `neith-dev` container on the default Docker bridge (172.17.0.2) connects to `10.10.10.2:443` and `:22`, so instruments in the Compose stack can reach LAN devices without extra network config. |
 | Reconnect | `nmcli device disconnect/connect enp129s0`: `neith-lan` re-selected, dnsmasq kept serving, HT802 reachable again |
-| Isolation | Devices have no gateway and the PC does no NAT, so LAN traffic can't reach the internet. Caveat: `ip_forward=1` (set by Docker), so containment of a device with a manually set gateway depends on the iptables FORWARD policy (normally DROP under Docker). **Pending: confirm `sudo iptables -S FORWARD`.** |
+| Isolation | Devices have no gateway and the PC does no NAT, so LAN traffic can't reach the internet. `ip_forward=1` (Docker) and, checked by the owner 2026-10-31, the FORWARD policy is **ACCEPT** on Docker 29 (`-P FORWARD ACCEPT`, then `DOCKER-USER`, `DOCKER-FORWARD`), not the DROP older Docker set. So a device that learned a gateway by hand could get packets forwarded (unanswered, since nothing NATs them). Closed with `neith-forward-guard.sh`: `DOCKER-USER -i enp129s0 -m conntrack --ctstate NEW -j DROP`, installed by the installer as `neith-forward-guard.service`. Container → device traffic is unaffected (replies are ESTABLISHED). |
 | Xprinter | Found on the LAN at its old router-era static `192.168.1.111/24` (gw `192.168.1.1`, DHCP off), reached through a temporary runtime address `192.168.1.10` on `enp129s0`. Changed on its web page to static `10.10.10.3/24`, gateway `0.0.0.0`, and restarted. Now answers ping (<1 ms); tcp/80, 4000, 9100 open. `DLE EOT 1-4` over tcp/9100 returns `16 12 12 12` (online, cover closed, no error, paper present) from both host and container. Temporary address removed (`nmcli device reapply`). A 3-minute capture over the restart saw no DHCP or gratuitous ARP from it. |
 | Reboot | Not tested (avoided rebooting). Persistence relies on `neith-lan` autoconnect (priority 100) and `neith-dhcp.service` being enabled. |
 
@@ -94,6 +94,7 @@ sudo deploy/network/install-neith-dhcp.sh
 
 - Daemon: `dnsmasq` 2.90 from the already installed `dnsmasq-base` package. The full `dnsmasq` package is **not** installed, so there's no global service grabbing port 53.
 - Unit: `/etc/systemd/system/neith-dhcp.service` (source `deploy/network/neith-dhcp.service`), enabled, runs as user `dnsmasq`.
+- Forward guard: `/etc/neith/neith-forward-guard.sh` + `neith-forward-guard.service` (oneshot after docker.service), see section 5. Added 2026-10-31; the owner runs `sudo deploy/network/install-neith-dhcp.sh` again to install it.
 - Config: `/etc/neith/dnsmasq-neith.conf` (source `deploy/network/dnsmasq-neith.conf`):
   - `port=0`: DNS disabled, DHCP only.
   - `interface=enp129s0` + `bind-dynamic`: the socket is bound to the device (`0.0.0.0%enp129s0:67`), so it coexists with LXC's dnsmasq on `lxcbr0` and survives the interface going down and up.
@@ -112,24 +113,27 @@ The XPrinter POS-80 has both USB and an Ethernet module. It is now on the device
 - Local `config/instruments.toml` (untracked) now has `transport = { kind = "tcp-raw", host = "10.10.10.3", port = 9100 }` for `printer-1`, with the same `escpos` 80 mm / `cp437` index 0 driver (it is the same printer, so the code-page probes still apply). `machinectl instruments` loads it as `printer-1 escpos tcp-raw`. Running Neith no longer needs `compose.printer.yaml`; containers reach the LAN via the default bridge.
 - Module web page: `http://10.10.10.3/`. It speaks HTTP/0.9, so use `curl --http0.9`. Pages: Information, Configuration (static/DHCP, IP, mask, gateway), Printer Status, Printer Test, Restart. No login. Port 4000 is open too (likely the vendor's config tool; not used).
 - The USB path (`/dev/neith-printer-1`, udev rule, `compose.printer.yaml`) is still valid if the cable goes back to USB.
-- Not yet verified through Neith itself: an end-to-end print via `tcp-raw`. Physical output needs owner authorization (see AGENTS.md).
+- Verified through Neith on 2026-10-31 with owner authorization: `docker compose up -d --build --wait` → `machinectl instruments` (`printer-1 escpos tcp-raw`) → injected event `a1c3e5f7-…` → `delivered`, one attempt, no error; reinjection `deduplicated`; stack stopped. The owner confirms the paper output (one receipt).
 
-## 9. Remaining SIP/PBX work
+## 9. HT802 facts and remaining SIP/PBX work
 
 Roadmap context: telephony is M4 (hardware-free Asterisk/softphone lab) and then M5 (real analog phone; the roadmap names an HT801, the owner has an HT802). Nothing below authorizes starting those milestones early.
 
-The HT802 is an analog telephone adapter only: it converts each FXS port into a SIP user agent. It doesn't provide a PBX or registrar. To control the Harel phone, Neith needs a SIP peer:
+### What was read on 2026-10-31 (admin login, read-only, config exported)
 
-1. **Admin access.** Model, firmware and port config are only visible after login at `https://10.10.10.2/`. Newer HT80x units ship with a unique admin password printed on the bottom label. The credentials are needed before anything else is read or changed.
-2. **Read the current FXS port 1 config** (SIP server, user ID, auth ID, local SIP port, which defaults to UDP 5060 for FXS1, NAT/registration settings) before deciding anything. Don't overwrite existing working credentials without approval.
-3. **Choose the SIP peer:** Asterisk or FreeSWITCH on 10.10.10.1 (most flexible), or a SIP library inside Neith. The HT802 would register to 10.10.10.1.
-4. **Control model:**
-   - *Ring the phone*: the peer sends an INVITE to the HT802 account. The phone rings, and when it's picked up the call is answered (caller ID via FSK/DTMF is configurable).
-   - *Phone picked up / dialled*: the HT802 sends an INVITE with the dialled digits. "Offhook Auto-Dial" / hotline makes lifting the handset immediately call a fixed Neith extension.
-   - *Audio*: RTP (G.711) between the HT802 and the peer, so Neith can play TTS or prompts and record speech. DTMF uses RFC2833.
-   - *Hang-up*: BYE in either direction.
-5. **Time:** the HT802 has no internet and no NTP server, and its clock reads March 2026. If caller-ID time or logs matter, serve NTP from 10.10.10.1 (chrony `allow 10.10.10.0/24`) and add `dhcp-option=option:ntp-server,10.10.10.1`.
-6. **Firmware updates** need internet. Do them by temporarily giving it a path, or upload manually via the web UI.
+- Product `HT802V2` (Grandstream), MAC `EC74D7FA6FC6`, Vue web UI build `1770202008296` (2026-02-04). Firmware string not read yet (Status page in the UI).
+- Admin credentials: the owner provided them; they live in the untracked `.env` as `HT802_ADMIN_USER` / `HT802_ADMIN_PASSWORD`. Never copy them into the repository or logs. `default_auth` is `false`, so the factory password has already been changed.
+- FXS port 1 is **unconfigured**: no SIP server (`P47`), no user/auth ID (`P35`/`P36`), account inactive (`P271=0`). Network: DHCP (`P8=0`). NTP `pool.ntp.org` (unreachable; clock reads 2026-03-18). Provisioning idle ("Downloading file from url" last status, no server reachable). No SIP trace, no core dump.
+- Backups in untracked `var/ht802/`: `ht802-config.bin` (plain `P<n>=value` text, 1799 lines), `ht802-config.xml` (XML provisioning format, importable through the web UI or a provisioning server), `ht802-export.txt` (encrypted vendor export). Re-export before any configuration change; this is the "backup config export" deliverable of M5.
+- Web API (lighttpd, HTTPS, self-signed): `POST /cgi-bin/dologin` with form fields `username` and `P2=base64(password)` returns `{"response":"success","body":{"session_token":…,"role":"admin"}}` and sets a `session_id` cookie. Later calls are `POST` with the token appended as a `session_token` form field (GET with `?session_token=` is rejected except for the download endpoints, which need the cookie too). Read values: `POST /cgi-bin/api.values.get` with `request=P47:P35:…`; write: `POST /cgi-bin/api.values.post` with `P<n>=…&update=1` (or `apply=1`). Other useful endpoints: `api-get_system_base_info`, `api-get_time`, `api-get_sip`, `download_cfg`, `download_cfg_xml`, `dologout`. `unit_reset` exists; never call it. A small client lives in the agent's scratch area only; port it to `scripts/` when M5 needs it.
+
+### M4/M5 plan notes
+
+1. **Peer:** Asterisk (or FreeSWITCH) on the PC. The HT802 will register to `10.10.10.1`. **Decision for the M4 ADR:** Asterisk must bind on the host's `10.10.10.1` (Compose `network_mode: host`, or a macvlan on `enp129s0`). Behind the default Docker bridge the HT802 cannot reach it (no published SIP/RTP port range, and SIP over NAT is fragile). The softphone test in M4 should already use that network layout so M5 only adds the HT802 account.
+2. **Control model:** ring = INVITE from Asterisk to the FXS1 account; pick-up/dial = INVITE from the HT802 (set Offhook Auto-Dial so lifting the handset calls a fixed Neith extension); audio = RTP G.711 both ways; DTMF RFC2833; hang-up = BYE. Caller-ID (FSK) goes to the phone only if it has a display.
+3. **Time:** serve NTP from `10.10.10.1` (chrony `allow 10.10.10.0/24`), set `P30=10.10.10.1` and `dhcp-option=option:ntp-server,10.10.10.1`. Only needed if HT802 logs/caller-ID time matter.
+4. **Firmware updates** need internet: temporary route, or manual upload via the web UI.
+5. **Second FXS port** is free for a second phone later (e.g. a rotary set), same model as a second instrument.
 
 ## 10. Troubleshooting
 
@@ -139,6 +143,7 @@ The HT802 is an analog telephone adapter only: it converts each FXS port into a 
 | PC has no 10.10.10.1 | `nmcli -f NAME,DEVICE c show --active`. If `Wired connection 1` is active instead: `nmcli connection up neith-lan`. |
 | Device gets no IP | `systemctl status neith-dhcp`, `journalctl -u neith-dhcp -f`, then power-cycle the device. No DISCOVER in the log means a layer-1/2 problem. |
 | Unknown device, unknown MAC | Look in the leases file (pool .100-.199), or `ip neigh show dev enp129s0`. Fully passive capture: `sudo tcpdump -eni enp129s0 port 67 or arp`. |
+| HT802 admin login fails | Credentials in `.env`; the device locks out after repeated failures (`api-get_lockouts`). Wait, then retry. |
 | HT802 IP unknown, no DHCP | Phone IVR: dial `***` on the Harel phone. The menu reads out the IP address (see the HT80x user guide for menu numbers). |
 | Default route changed | `ip route show default` should only show `wlp130s0f0`. `neith-lan` has `never-default yes`. |
 | Internet broken after changes | `nmcli connection down neith-lan`. If the internet comes back, report it as a bug; this setup should never affect it. |
