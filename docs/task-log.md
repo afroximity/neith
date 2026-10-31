@@ -70,3 +70,9 @@ Owner assigned M1-05 per `docs/tasks/m1-05-crash-safe-dispatch.md` and authorize
 - Verified: `make check` passed (39 tests, rustfmt, Clippy); `python3 scripts/acceptance.py` two passes (`var/acceptance-85e9f715157c`, `var/acceptance-420f71011549`).
 - Physical: `var/state/neith.db` copied to `var/state/neith.db.schema1` first (restore note: the first `run` rewrites the DB to schema 2 and older binaries refuse it; rollback = stop, restore the copy, start the old image). `docker compose up -d --build --wait` → `started` with `schema_version: 2`, no recovery; `machinectl instruments` → `printer-1 escpos tcp-raw`; injected `bb75422b-6bba-4f79-9167-87bc0f465c9a` → delivered (1 attempt, no error); `machinectl replay` → delivery `aadbe2c8-95d5-486c-a558-35732713f21a` → delivered (2 attempts); `docker compose down`. Receipts say `submitted`; the owner has not yet confirmed the two slips on paper.
 - Left out (per spec): M1-06, hourly/daily budgets, USB `LPGETSTATUS` pre-flight changes, operator-present drills (cover open, paper out, cable pull, kill during a real send). Next: M1-06.
+
+## 2026-10-31 — Telephone spike: Neith called the owner
+
+- Owner request: a quick proof that Neith can ring the Harel phone and speak. Built `deploy/pbx-spike/` (Asterisk 20 on the host network, bound to 10.10.10.1:5060; espeak-ng Turkish greeting at 8 kHz; call-file originate). Configured HT802 FXS1 through its web API (P271, P47, P35, P36, P34, P3, P32=1). Registration confirmed on both sides; the call rang, was answered, the greeting played, the call hung up. First attempt played nothing because the Ubuntu package's sound directory is `/usr/share/asterisk/sounds`; fixed in the entrypoint.
+- Not milestone work: M1 stays active, M1-05 spec is ready for the executing agent. The spike's findings (host-network PBX, HT802 parameter map, API token rotation) feed M4/M5 and are recorded in `docs/neith-device-network.md` §9.1.
+

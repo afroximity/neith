@@ -1,0 +1,11 @@
+# Telephone spike. Run from the repo root:
+#   docker compose --env-file .env -f deploy/pbx-spike/compose.yaml up -d --build
+#   deploy/pbx-spike/call.sh            # ring the Harel phone and speak once
+services:
+  pbx:
+    build: .
+    network_mode: host
+    environment:
+      NEITH_SIP_PASSWORD: "${NEITH_SIP_PASSWORD:?set in .env}"
+      NEITH_HELLO_TEXT: "${NEITH_HELLO_TEXT:-}"
+    stop_grace_period: 3s

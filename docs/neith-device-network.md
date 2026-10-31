@@ -135,6 +135,24 @@ Roadmap context: telephony is M4 (hardware-free Asterisk/softphone lab) and then
 4. **Firmware updates** need internet: temporary route, or manual upload via the web UI.
 5. **Second FXS port** is free for a second phone later (e.g. a rotary set), same model as a second instrument.
 
+### 9.1 Telephone spike (2026-10-31)
+
+Owner asked for a quick proof: "can you call me and say something?" Done the same day, outside milestone scope, with `deploy/pbx-spike/` (Asterisk 20 from the Ubuntu 24.04 package in a `network_mode: host` container, bound to `10.10.10.1:5060`; espeak-ng Turkish greeting band-limited and resampled to 8 kHz; a call file rings `PJSIP/ht802-1`, plays the greeting on answer, hangs up). The Harel phone rang, was answered, and the greeting played. Dialling `1` from the handset plays the same greeting (dialplan context `neith`).
+
+HT802 FXS1 is now configured: `P271=1` (account active), `P47=10.10.10.1`, `P35`/`P36`=`ht802-1`, `P34` = `NEITH_SIP_PASSWORD` from `.env`, `P3=Harel`, `P31=1`, `P130=0` (UDP), `P32=1` (register expiration 1 minute, so a PBX restart is recovered quickly; Asterisk keeps no contact across container restarts). Caller ID scheme `P853` left at default `0`; `P4921` shows the registration state, `P4901` the hook state.
+
+Web API facts learned: `api.values.post` takes the `P…` fields plus `update=1` (save) or `apply=1` (apply); every POST returns a new `token` in the body that replaces `session_token` for the next request (reusing the old one gives `invalid session`). Setting an account active with `apply=1` re-registers; toggling `P271` off/on forces a fresh REGISTER. The V2 UI maps FXS1 account fields in `app.<build>.js` (`{lang:"lan5019",p:"P47"}` style); FXS2 uses `P7xx` (`P747`, `P735`, `P736`, `P734`, `P703`).
+
+Run / stop the spike from the repo root:
+
+```sh
+docker compose --env-file .env -f deploy/pbx-spike/compose.yaml up -d --build
+deploy/pbx-spike/call.sh
+docker compose --env-file .env -f deploy/pbx-spike/compose.yaml down
+```
+
+M4 still owns the real design (TTS pipeline, call lifecycle, fixtures, tests); the spike only proves the hardware path and the HT802 parameter map.
+
 ## 10. Troubleshooting
 
 | Symptom | Check |
