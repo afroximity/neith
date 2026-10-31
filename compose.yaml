@@ -5,13 +5,20 @@ services:
     environment:
       NEITH_DB: /state/neith.db
       NEITH_OUTPUT: /output
-      NEITH_PROVIDER: "${NEITH_PROVIDER:-disabled}"
+      # Empty: `[provider] connector` in config/neith.toml decides (ADR 008).
+      NEITH_PROVIDER: "${NEITH_PROVIDER:-}"
       NEITH_INSTRUMENTS: /config/instruments.toml
       NEITH_CONFIG: /config/neith.toml
+      # Home coordinates for Open-Meteo, from the untracked .env; empty disables
+      # weather. Never logged.
+      NEITH_HOME_LAT: "${NEITH_HOME_LAT:-}"
+      NEITH_HOME_LON: "${NEITH_HOME_LON:-}"
     volumes:
       - ./var/state:/state
       - ./var/output:/output
       - ./config:/config:ro
+      # The host provider gateway's socket (deploy/provider-gateway, ADR 007).
+      - ./var/run:/run/neith
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

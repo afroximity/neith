@@ -26,3 +26,31 @@ autonomous_per_day = 3
 # within this many hours is suppressed as repeated_within_window, 0..8760;
 # 0 disables the check. owner.message is exempt.
 window_hours = 24
+
+[provider]
+# Who phrases behaviour text (daily summary, owner replies, pattern notices):
+# "disabled" (deterministic Turkish fallback text, no calls), "fake" (tests),
+# "claude-code" (host gateway, ADR 007). NEITH_PROVIDER in .env overrides it.
+connector = "disabled"
+# Gateway socket inside the container (Compose mounts ./var/run here).
+socket = "/run/neith/provider.sock"
+# Deadline of one provider call, 5..300 seconds; after it the fallback text prints.
+timeout_s = 60
+
+[retention]
+# Daily retention pass (ADR 008), 1..3650 days each. Owner message text is
+# redacted after owner_text_days (IDs, decisions and hashes stay).
+owner_text_days = 30
+# Episodic memory rows are deleted after episodes_days.
+episodes_days = 180
+# Other event text is redacted and heartbeat rows deleted after events_days.
+events_days = 180
+
+[behaviours]
+# Daily summary at this local time, once per day, never during quiet hours
+# (a missed one runs once later the same day). Counts toward the budget.
+daily_summary = true
+daily_summary_at = "08:30"
+# One notice when the same observation was suppressed as a repeat 3 times in
+# 7 days; then a 7-day cooldown for that observation.
+pattern_notice = true

@@ -10,11 +10,15 @@ use std::{
 };
 use uuid::Uuid;
 
+pub mod behaviour;
 pub mod clock;
 pub mod config;
 pub mod demo;
 pub mod instruments;
+pub mod memory;
 pub mod policy;
+pub mod weather;
+pub use behaviour::Composition;
 pub use clock::{Clock, VirtualClock};
 pub use config::RuntimeConfig;
 pub use demo::{preview, PreviewOutcome, Scenario};
@@ -42,8 +46,20 @@ struct Routed {
     /// The channel class when routed: a speech the novelty and budget checks count.
     spoken: Option<ChannelClass>,
     policy: PolicyDecision,
+    /// The behaviour that words the event; routed rows then wait for `compose`.
+    behaviour: Option<&'static str>,
 }
 impl Routed {
+    /// Episode kind of this decision (M2-05).
+    fn episode_kind(&self) -> &'static str {
+        if self.decision == policy::DEFERRED {
+            "deferred"
+        } else if self.spoken.is_some() {
+            "spoken"
+        } else {
+            "suppressed"
+        }
+    }
     /// Records the fingerprint of a routed speech; call after the event row exists.
     fn remember(&self, conn: &Connection, event: &Event) -> Result<()> {
         if let Some(class) = self.spoken {
@@ -70,6 +86,7 @@ fn routed(
 ) -> Result<Routed> {
     let (mut state, mut instrument, mut request, mut next_attempt_at, mut spoken) =
         ("suppressed", None, None, None, None);
+    let behaviour = policy::behaviour_of(event);
     let decision = match policy.verdict {
         Verdict::Suppress { reason } => reason,
         Verdict::Defer { until } => {
@@ -94,10 +111,13 @@ fn routed(
                 Some(target) => {
                     state = "pending";
                     instrument = Some(target.id.clone());
-                    request = Some(serde_json::to_string(&delivery_request(
-                        event,
-                        fake_provider,
-                    ))?);
+                    // Behaviour rows get their request from `Core::compose`.
+                    if behaviour.is_none() {
+                        request = Some(serde_json::to_string(&delivery_request(
+                            event,
+                            fake_provider,
+                        ))?);
+                    }
                     spoken = Some(channel_class);
                     eligible_reason(channel_class)
                 }
@@ -112,7 +132,31 @@ fn routed(
         next_attempt_at,
         spoken,
         policy,
+        behaviour,
     })
+}
+/// Intake of a new event inside an open write transaction: policy, routing, the
+/// event row, the fingerprint of a routed speech and the decision's episode.
+fn record_event(
+    conn: &Connection,
+    config: &RuntimeConfig,
+    now: DateTime<Utc>,
+    event: &Event,
+    registry: &Registry,
+    fake_provider: bool,
+) -> Result<Routed> {
+    let decision = policy::evaluate(event, config, now, Some(conn))?;
+    let outcome = routed(event, decision, registry, fake_provider)?;
+    conn.execute(
+        "INSERT INTO events(event_id,body,state,decision,instrument,request,next_attempt_at,policy,behaviour,recorded_at) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![event.event_id.to_string(), serde_json::to_string(event)?, outcome.state, outcome.decision,
+                outcome.instrument, outcome.request, outcome.next_attempt_at,
+                serde_json::to_string(&[&outcome.policy])?, outcome.behaviour, now.timestamp()],
+    )?;
+    outcome.remember(conn, event)?;
+    memory::record_episode(conn, config, now, event, &outcome)?;
+    Ok(outcome)
 }
 /// A local test double, with no network client or model dependency.
 pub struct FakeProvider;
@@ -185,7 +229,7 @@ enum Claimed {
 }
 
 /// Database schema written and accepted by this binary (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 const HOUR: i64 = 3_600;
 const DAY: i64 = 86_400;
 
@@ -287,6 +331,10 @@ pub struct Scheduled {
     pub missed: i64,
     /// Deferred events re-evaluated, with their new `events.decision`.
     pub reevaluated: Vec<(String, &'static str)>,
+    /// Counts of the daily retention pass, when it ran in this call.
+    pub retention: Option<Value>,
+    /// Behaviour events created by this call: `(event_id, behaviour, decision)`.
+    pub behaviours: Vec<(String, &'static str, &'static str)>,
 }
 /// `body, state, decision, instrument, next_attempt_at, policy, receipt`.
 type ExplainRow = (
@@ -325,8 +373,10 @@ impl Core {
         conn.busy_timeout(Duration::from_secs(10))?;
         // foreign_keys is a no-op inside a transaction, so the table rebuild in
         // migration 002 turns it off here and back on after the commit.
+        // secure_delete zeroes freed content, so text the retention pass redacts
+        // does not linger in free pages (ADR 008).
         conn.execute_batch(
-            "PRAGMA foreign_keys=OFF; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;",
+            "PRAGMA foreign_keys=OFF; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;",
         )?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -350,6 +400,9 @@ impl Core {
         }
         if version < 4 {
             tx.execute_batch(include_str!("../migrations/004_policy.sql"))?;
+        }
+        if version < 5 {
+            tx.execute_batch(include_str!("../migrations/005_behaviour.sql"))?;
         }
         tx.commit()?;
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
@@ -389,16 +442,17 @@ impl Core {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let old: Option<String> = tx
+        let old: Option<(String, Option<i64>)> = tx
             .query_row(
-                "SELECT body FROM events WHERE event_id=?1",
+                "SELECT body,redacted_at FROM events WHERE event_id=?1",
                 [event.event_id.to_string()],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(old) = old {
+        if let Some((old, redacted)) = old {
+            // A redacted row cannot be compared; its ID still deduplicates.
             ensure!(
-                old == body,
+                redacted.is_some() || old == body,
                 "event ID already exists with different content"
             );
             let id = event.event_id.to_string();
@@ -414,14 +468,10 @@ impl Core {
             return Ok(false);
         }
         let now = self.clock.now();
-        let decision = policy::evaluate(event, &self.config, now, Some(&tx))?;
-        let outcome = routed(event, decision, registry, fake_provider)?;
-        tx.execute(
-            "INSERT INTO events(event_id,body,state,decision,instrument,request,next_attempt_at,policy) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![event.event_id.to_string(), body, outcome.state, outcome.decision, outcome.instrument,
-                    outcome.request, outcome.next_attempt_at, serde_json::to_string(&[&outcome.policy])?],
-        )?;
-        outcome.remember(&tx, event)?;
+        let outcome = record_event(&tx, &self.config, now, event, registry, fake_provider)?;
+        if outcome.decision == "repeated_within_window" && self.config.pattern_notice {
+            behaviour::pattern_notice(&tx, &self.config, now, event, registry)?;
+        }
         let memory = MemoryRecord {
             event_id: event.event_id,
             observed_at: now,
@@ -747,7 +797,11 @@ impl Core {
                 |r| r.get(0),
             )?)
         };
-        if !heartbeat_work(read_due(&self.conn)?) && !deferred_due(&self.conn)? {
+        if !heartbeat_work(read_due(&self.conn)?)
+            && !deferred_due(&self.conn)?
+            && !memory::retention_due(&self.conn, &self.config, now)?
+            && behaviour::summary_due(&self.conn, &self.config, now)?.is_none()
+        {
             return Ok(Scheduled::default());
         }
         let tx = self
@@ -797,6 +851,9 @@ impl Core {
                 params![HEARTBEAT_DUE, next.to_string()],
             )?;
         }
+        if memory::retention_due(&tx, &self.config, now)? {
+            out.retention = Some(memory::retention_pass(&tx, &self.config, now)?);
+        }
         let rows: Vec<(String, String)> = tx
             .prepare(
                 "SELECT event_id,body FROM events WHERE state='pending' AND request IS NULL AND next_attempt_at<=?1 ORDER BY rowid",
@@ -814,6 +871,7 @@ impl Core {
                         serde_json::to_string(&r.policy)?, id],
             )?;
             r.remember(&tx, &event)?;
+            memory::record_episode(&tx, &self.config, now, &event, &r)?;
             audit(
                 &tx,
                 now,
@@ -823,6 +881,10 @@ impl Core {
                 Some(r.decision),
             )?;
             out.reevaluated.push((id, r.decision));
+        }
+        if let Some(day) = behaviour::summary_due(&tx, &self.config, now)? {
+            let (id, decision) = behaviour::daily_summary(&tx, &self.config, now, day, registry)?;
+            out.behaviours.push((id, "daily_summary", decision));
         }
         tx.commit()?;
         Ok(out)
@@ -878,13 +940,39 @@ impl Core {
                 |r| r.get(0),
             )
             .optional()?;
+        let (behaviour, recorded_at, redacted_at): (Option<String>, Option<i64>, Option<i64>) =
+            self.conn.query_row(
+                "SELECT behaviour,recorded_at,redacted_at FROM events WHERE event_id=?1",
+                [event_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+        // The behaviour chain (ADR 008): the trigger's referenced episodes, this
+        // event's own episodes and its provider calls.
+        let referenced: Vec<i64> = audit
+            .iter()
+            .filter(|a| a["action"] == "behaviour_trigger")
+            .filter_map(|a| a["detail"].as_str())
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .flat_map(|d| {
+                d["episodes"]
+                    .as_array()
+                    .map(|ids| ids.iter().filter_map(Value::as_i64).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let episodes = memory::episodes_of(&self.conn, event_id)?;
+        let referenced_episodes = memory::episodes_by_id(&self.conn, &referenced)?;
+        let provider_calls = behaviour::provider_calls_of(&self.conn, event_id)?;
         Ok(Some(json!({
             "event": {"event_id":event.event_id,"event_type":event.event_type,"source":event.source,
                       "created_at":event.created_at,"thread_id":event.thread_id,"privacy":event.privacy,
                       "urgency":event.urgency},
             "state": state, "decision": decision, "instrument": instrument, "next_attempt_at": next,
+            "behaviour": behaviour, "recorded_at": recorded_at, "redacted_at": redacted_at,
             "policy": parse(policy)?, "fingerprints": fingerprints, "audit": audit,
             "attempts": attempts, "receipt": parse(receipt)?, "memory": parse(memory)?,
+            "episodes": episodes, "referenced_episodes": referenced_episodes,
+            "provider_calls": provider_calls,
         })))
     }
     pub fn pause(&mut self, paused: bool) -> Result<()> {
@@ -989,7 +1077,8 @@ impl Core {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row: Option<(String, Option<String>)> = tx
             .query_row(
-                "SELECT request,instrument FROM events WHERE event_id=?1 AND state IN ('failed','dead_letter','delivered')",
+                "SELECT request,instrument FROM events WHERE event_id=?1 AND state IN ('failed','dead_letter','delivered') \
+                 AND redacted_at IS NULL AND request IS NOT NULL",
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -1027,8 +1116,10 @@ impl Core {
             [],
             |r| r.get(0),
         )?;
+        // A negative age is the promise `compose` writes before a provider call
+        // (deadline + 5 s); a promise is honoured up to the longest timeout.
         let age = self.clock.now().timestamp() - heartbeat.parse::<i64>()?;
-        Ok((0..=10).contains(&age))
+        Ok((-310..=10).contains(&age))
     }
     /// SHA-256 (hex) and byte count of the payload rendered at claim, never its text.
     /// `None` when the event is unknown or has not been claimed yet.
@@ -1081,8 +1172,13 @@ impl Core {
                 held.insert(i.id.clone(), reason);
             }
         }
-        // Order: pause, quiet hours, the gate, a retry not yet due, then the budget.
-        let waiting = |state: &str, decision: &str, instrument: Option<&str>, next: Option<i64>| {
+        // Order: pause, quiet hours, wording, the gate, a retry not yet due, then
+        // the budget.
+        let waiting = |state: &str,
+                       decision: &str,
+                       instrument: Option<&str>,
+                       next: Option<i64>,
+                       composing: bool| {
             if state != "pending" {
                 return None;
             }
@@ -1091,6 +1187,9 @@ impl Core {
             }
             if decision == policy::DEFERRED {
                 return Some("quiet_hours");
+            }
+            if composing {
+                return Some("compose");
             }
             let gate = instrument.and_then(|i| held.get(i).copied());
             if gate == Some("delivery_disabled") {
@@ -1101,18 +1200,23 @@ impl Core {
             }
             gate
         };
-        let mut stmt = self.conn.prepare("SELECT event_id,state,decision,instrument,(SELECT count(*) FROM attempts a WHERE a.event_id=e.event_id),(SELECT json_extract(body,'$.error_code') FROM attempts a WHERE a.event_id=e.event_id ORDER BY id DESC LIMIT 1),next_attempt_at,dispatch_started FROM events e WHERE json_extract(body,'$.event_type') IS NOT 'heartbeat.tick' ORDER BY rowid")?;
+        let mut stmt = self.conn.prepare("SELECT event_id,state,decision,instrument,(SELECT count(*) FROM attempts a WHERE a.event_id=e.event_id),(SELECT json_extract(body,'$.error_code') FROM attempts a WHERE a.event_id=e.event_id ORDER BY id DESC LIMIT 1),next_attempt_at,dispatch_started,behaviour,request IS NULL AND instrument IS NOT NULL FROM events e WHERE json_extract(body,'$.event_type') IS NOT 'heartbeat.tick' ORDER BY rowid")?;
         let rows = stmt.query_map([], |r| {
             let state = r.get::<_, String>(1)?;
             let instrument = r.get::<_, Option<String>>(3)?;
             let next = r.get::<_, Option<i64>>(6)?;
             let decision = r.get::<_, String>(2)?;
-            let waiting = waiting(&state, &decision, instrument.as_deref(), next);
-            Ok(json!({"event_id":r.get::<_,String>(0)?,"state":state,"decision":decision,"instrument":instrument,"attempts":r.get::<_,i64>(4)?,"last_error":r.get::<_,Option<String>>(5)?,"next_attempt_at":next,"dispatch_started":r.get::<_,Option<String>>(7)?,"waiting":waiting}))
+            let behaviour = r.get::<_, Option<String>>(8)?;
+            let composing = r.get::<_, bool>(9)?;
+            let waiting = waiting(&state, &decision, instrument.as_deref(), next, composing);
+            Ok(json!({"event_id":r.get::<_,String>(0)?,"state":state,"decision":decision,"instrument":instrument,"attempts":r.get::<_,i64>(4)?,"last_error":r.get::<_,Option<String>>(5)?,"next_attempt_at":next,"dispatch_started":r.get::<_,Option<String>>(7)?,"behaviour":behaviour,"waiting":waiting}))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         let memory: i64 = self
             .conn
             .query_row("SELECT count(*) FROM memory", [], |r| r.get(0))?;
+        let episodes: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM episodes", [], |r| r.get(0))?;
         let heartbeat_due: Option<String> = self
             .conn
             .query_row(
@@ -1125,7 +1229,8 @@ impl Core {
         schedule["quiet_now"] = json!(self.config.is_quiet(now));
         schedule["heartbeat_next_due"] = json!(heartbeat_due.and_then(|v| v.parse::<i64>().ok()));
         Ok(
-            json!({"paused":paused,"schedule":schedule,"instruments":instruments,"events":rows,"memory_records":memory}),
+            json!({"paused":paused,"schedule":schedule,"instruments":instruments,"events":rows,"memory_records":memory,"episodes":episodes,
+                   "weather":weather::facts(&self.conn, &self.config, now)?}),
         )
     }
 }

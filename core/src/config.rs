@@ -1,10 +1,55 @@
-//! Runtime configuration `config/neith.toml` (ADR 006): schedule, quiet hours,
-//! communication budget and novelty window. A missing file means the defaults.
+//! Runtime configuration `config/neith.toml` (ADR 006, ADR 008): schedule, quiet
+//! hours, communication budget, novelty window, provider connector, retention and
+//! behaviours. A missing file means the defaults.
 use anyhow::{anyhow, bail, ensure, Result};
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Provider connectors `[provider] connector` and `NEITH_PROVIDER` accept (ADR 007).
+pub const CONNECTORS: &[&str] = &["disabled", "fake", "claude-code"];
+
+/// `[provider]`: which connector phrases behaviour text, and how to reach it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderSettings {
+    /// `disabled`, `fake` or `claude-code`; `NEITH_PROVIDER` overrides it.
+    pub connector: String,
+    /// Gateway socket of the `claude-code` connector.
+    pub socket: PathBuf,
+    /// Deadline of one provider call in seconds, `5..=300`.
+    pub timeout_s: u32,
+}
+impl Default for ProviderSettings {
+    fn default() -> Self {
+        Self {
+            connector: "disabled".into(),
+            socket: PathBuf::from("/run/neith/provider.sock"),
+            timeout_s: 60,
+        }
+    }
+}
+
+/// `[retention]` (M2-05): ages in days after which the daily retention pass
+/// redacts or deletes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Retention {
+    /// Owner message text (event body, request, rendered payload) is redacted.
+    pub owner_text_days: u32,
+    /// Episodes expire and are deleted.
+    pub episodes_days: u32,
+    /// Other event text is redacted; heartbeat rows are deleted.
+    pub events_days: u32,
+}
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            owner_text_days: 30,
+            episodes_days: 180,
+            events_days: 180,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RuntimeConfig {
@@ -18,6 +63,13 @@ pub struct RuntimeConfig {
     pub autonomous_per_day: u32,
     /// Novelty window in hours; 0 disables the novelty check.
     pub novelty_window_hours: u32,
+    pub provider: ProviderSettings,
+    /// `None`: no retention pass (the unrestricted library default).
+    pub retention: Option<Retention>,
+    /// Local time of the daily summary; `None` disables it.
+    pub daily_summary_at: Option<NaiveTime>,
+    /// Whether repeated suppressions produce a pattern notice.
+    pub pattern_notice: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -30,6 +82,10 @@ impl Default for RuntimeConfig {
             heartbeat_minutes: 15,
             autonomous_per_day: 3,
             novelty_window_hours: 24,
+            provider: ProviderSettings::default(),
+            retention: Some(Retention::default()),
+            daily_summary_at: Some(hm(8, 30)),
+            pattern_notice: true,
         }
     }
 }
@@ -47,6 +103,33 @@ struct File {
     budget: Budget,
     #[serde(default)]
     novelty: Novelty,
+    #[serde(default)]
+    provider: Provider,
+    #[serde(default)]
+    retention: RetentionFile,
+    #[serde(default)]
+    behaviours: Behaviours,
+}
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Provider {
+    connector: Option<String>,
+    socket: Option<String>,
+    timeout_s: Option<u32>,
+}
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RetentionFile {
+    owner_text_days: Option<u32>,
+    episodes_days: Option<u32>,
+    events_days: Option<u32>,
+}
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Behaviours {
+    daily_summary: Option<bool>,
+    daily_summary_at: Option<String>,
+    pattern_notice: Option<bool>,
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -83,6 +166,10 @@ impl RuntimeConfig {
             heartbeat_minutes: 15,
             autonomous_per_day: u32::MAX,
             novelty_window_hours: 0,
+            provider: ProviderSettings::default(),
+            retention: None,
+            daily_summary_at: None,
+            pattern_notice: false,
         }
     }
     pub fn from_toml(text: &str) -> Result<Self> {
@@ -112,7 +199,69 @@ impl RuntimeConfig {
             ensure!(h <= 8760, "window_hours must be 0..=8760");
             c.novelty_window_hours = h;
         }
+        if let Some(name) = file.provider.connector {
+            ensure!(
+                CONNECTORS.contains(&name.as_str()),
+                "provider connector must be disabled, fake or claude-code"
+            );
+            c.provider.connector = name;
+        }
+        if let Some(socket) = file.provider.socket {
+            ensure!(
+                socket.starts_with('/') && socket.len() <= 100,
+                "provider socket must be an absolute path"
+            );
+            c.provider.socket = PathBuf::from(socket);
+        }
+        if let Some(t) = file.provider.timeout_s {
+            ensure!((5..=300).contains(&t), "provider timeout_s must be 5..=300");
+            c.provider.timeout_s = t;
+        }
+        let mut retention = Retention::default();
+        for (field, value, slot) in [
+            (
+                "owner_text_days",
+                file.retention.owner_text_days,
+                &mut retention.owner_text_days,
+            ),
+            (
+                "episodes_days",
+                file.retention.episodes_days,
+                &mut retention.episodes_days,
+            ),
+            (
+                "events_days",
+                file.retention.events_days,
+                &mut retention.events_days,
+            ),
+        ] {
+            if let Some(days) = value {
+                ensure!((1..=3650).contains(&days), "{field} must be 1..=3650");
+                *slot = days;
+            }
+        }
+        c.retention = Some(retention);
+        if let Some(t) = file.behaviours.daily_summary_at {
+            c.daily_summary_at = Some(parse_time("daily_summary_at", &t)?);
+        }
+        if file.behaviours.daily_summary == Some(false) {
+            c.daily_summary_at = None;
+        }
+        if let Some(on) = file.behaviours.pattern_notice {
+            c.pattern_notice = on;
+        }
         Ok(c)
+    }
+    /// Applies `NEITH_PROVIDER` (when set and non-empty) over `[provider] connector`.
+    pub fn override_connector(&mut self, name: Option<&str>) -> Result<()> {
+        if let Some(name) = name.filter(|n| !n.is_empty()) {
+            ensure!(
+                CONNECTORS.contains(&name),
+                "provider must be disabled, fake or claude-code"
+            );
+            self.provider.connector = name.to_owned();
+        }
+        Ok(())
     }
     /// Loads `path` when it exists; otherwise the defaults. `(config, "file"|"default")`.
     pub fn load(path: &Path) -> Result<(Self, &'static str)> {
@@ -192,6 +341,23 @@ impl RuntimeConfig {
             "timezone": self.timezone.name(),
         })
     }
+    /// Turkish weekday name of the local date of `now`.
+    pub fn weekday_tr(&self, now: DateTime<Utc>) -> &'static str {
+        use chrono::Datelike;
+        const DAYS: [&str; 7] = [
+            "Pazartesi",
+            "Salı",
+            "Çarşamba",
+            "Perşembe",
+            "Cuma",
+            "Cumartesi",
+            "Pazar",
+        ];
+        DAYS[now
+            .with_timezone(&self.timezone)
+            .weekday()
+            .num_days_from_monday() as usize]
+    }
     /// Short description for `status` and logs.
     pub fn describe(&self) -> serde_json::Value {
         serde_json::json!({
@@ -201,6 +367,12 @@ impl RuntimeConfig {
             "heartbeat_minutes": self.heartbeat_minutes,
             "autonomous_per_day": (self.autonomous_per_day != u32::MAX).then_some(self.autonomous_per_day),
             "novelty_window_hours": self.novelty_window_hours,
+            "provider": self.provider.connector,
+            "daily_summary_at": self.daily_summary_at.map(|t| t.format("%H:%M").to_string()),
+            "pattern_notice": self.pattern_notice,
+            "retention": self.retention.map(|r| serde_json::json!({
+                "owner_text_days": r.owner_text_days, "episodes_days": r.episodes_days,
+                "events_days": r.events_days})),
         })
     }
 }
@@ -230,6 +402,24 @@ mod tests {
             ),
             (5, 0, 0)
         );
+        let c = RuntimeConfig::from_toml(
+            "[provider]\nconnector = \"fake\"\ntimeout_s = 30\n[retention]\nowner_text_days = 7\n\
+             [behaviours]\ndaily_summary = false\npattern_notice = false\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (c.provider.connector.as_str(), c.provider.timeout_s),
+            ("fake", 30)
+        );
+        assert_eq!(c.retention.unwrap().owner_text_days, 7);
+        assert_eq!(c.retention.unwrap().episodes_days, 180);
+        assert_eq!((c.daily_summary_at, c.pattern_notice), (None, false));
+        let mut c = RuntimeConfig::default();
+        c.override_connector(Some("")).unwrap();
+        assert_eq!(c.provider.connector, "disabled");
+        c.override_connector(Some("claude-code")).unwrap();
+        assert_eq!(c.provider.connector, "claude-code");
+        assert!(c.override_connector(Some("codex")).is_err());
         for bad in [
             "[schedule]\ntimezone = \"Mars/Olympus\"",
             "[schedule]\nquiet_start = \"7:00\"",
@@ -239,6 +429,12 @@ mod tests {
             "[budget]\nautonomous_per_day = 1001",
             "[novelty]\nwindow_hours = -1",
             "[other]\nx = 1",
+            "[provider]\nconnector = \"openai\"",
+            "[provider]\ntimeout_s = 1",
+            "[provider]\nsocket = \"relative.sock\"",
+            "[retention]\nowner_text_days = 0",
+            "[behaviours]\ndaily_summary_at = \"8:30\"",
+            "[behaviours]\nweekly = true",
         ] {
             assert!(RuntimeConfig::from_toml(bad).is_err(), "{bad}");
         }
