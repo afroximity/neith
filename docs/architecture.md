@@ -1,6 +1,6 @@
-# Architecture (M0 core, M1 instrument model, M2 policy)
+# Architecture (M0 core, M1 instrument model, M2 policy and behaviours)
 
-M1 replaced the single wired adapter with configured instruments; see [ADR 003](decisions/003-instrument-model.md). M1-05 split the worker step into two transactions with dead-letter recovery; see [ADR 004](decisions/004-crash-safe-dispatch.md) and "Dispatch" below. M1-06/M1-07 added the per-instrument delivery gate, rolling output budgets and the audit log; see [ADR 005](decisions/005-delivery-gate-and-budgets.md) and "Gate, budgets, audit" below. M2-01/M2-02 added the runtime config, clock, scheduler heartbeat, policy pipeline and decision chain; see [ADR 006](decisions/006-runtime-config-clock-policy.md) and "Policy v2 and scheduler" below. The rest of this document describes the M0 core.
+M1 replaced the single wired adapter with configured instruments; see [ADR 003](decisions/003-instrument-model.md). M1-05 split the worker step into two transactions with dead-letter recovery; see [ADR 004](decisions/004-crash-safe-dispatch.md) and "Dispatch" below. M1-06/M1-07 added the per-instrument delivery gate, rolling output budgets and the audit log; see [ADR 005](decisions/005-delivery-gate-and-budgets.md) and "Gate, budgets, audit" below. M2-01/M2-02 added the runtime config, clock, scheduler heartbeat, policy pipeline and decision chain; see [ADR 006](decisions/006-runtime-config-clock-policy.md) and "Policy v2 and scheduler" below. M2-03..M2-08 added the provider connector and gateway, the compose step, episodic memory, retention, the behaviours and the accelerated-week simulation; see [ADR 007](decisions/007-provider-connector-and-gateway.md), [ADR 008](decisions/008-compose-memory-retention-behaviours.md) and "M2 worker steps" below. The rest of this document describes the M0 core.
 
 One process runs the worker; the same `machinectl` executable opens the local database for operator commands. There is one Compose service, no exposed port, and no service bus. The Rust workspace keeps device code out of Core lifecycle logic.
 
@@ -79,6 +79,22 @@ Runtime policy comes from `config/neith.toml` (`NEITH_CONFIG`; missing = default
 
 `Core::schedule` also records one `heartbeat.tick` per period (aligned to multiples of the period; due time persisted, one catch-up tick after downtime with `missed` count). Heartbeats are suppressed events with an audit row, no memory row, and are omitted from `status.events`. `machinectl explain <event-id>` joins event metadata, policy decisions, fingerprints, audit rows, attempts, receipt and memory without message text. `Core::open` keeps M1 intake (`RuntimeConfig::unrestricted()`); `machinectl` uses `Core::open_with`.
 
+### M2 worker steps (M2-03..M2-08)
+
+Each `run` loop iteration calls, in order:
+
+1. `Core::schedule` (one write transaction, only when something is due): a due `heartbeat.tick`; the daily retention pass (first call of a local day); re-evaluation of deferred rows whose `quiet_end` has come (`policy_reevaluated`); the daily summary when due (`behaviour_trigger` → intake).
+2. `Core::compose(registry, provider)`: the oldest routed row that needs wording (`events.behaviour` set, `request` NULL: owner replies, summaries, pattern notices). The provider call runs with **no transaction open**; a following transaction stores the `provider_calls` trace, the `DeliveryRequest` (provider text or deterministic fallback) and a `composed` audit row.
+3. `Core::tick`: claim (transaction A: pause, gate, physical budget, render, `dispatching`) → transport with no transaction → complete (transaction B).
+
+Intake (`inject`, the dashboard) runs policy, routing, the fingerprint of a routed speech and the decision's episode in one transaction; a repeat suppression can create a pattern notice in the same transaction. Weather is polled at most once a minute into `weather_cache`.
+
+Schema 4 added `events.policy` (JSON array of decisions) and `fingerprints` (novelty and budget counts). Schema 5 added `events.behaviour`, `recorded_at`, `redacted_at` and the tables `provider_calls`, `weather_cache`, `episodes`, `behaviour_state` (summary last day, pattern cooldowns, retention last day).
+
+The explain chain for exit criterion 4 is event → `behaviour_trigger` (referenced episode IDs) → policy decisions with named checks → fingerprint → episodes → `composed` + provider call → attempts → receipt; no message text.
+
+`core/src/simulate.rs` (`machinectl simulate week`) runs those same three steps under a `VirtualClock` stepped one minute at a time against a throwaway database (`PRAGMA synchronous=OFF`), the file simulator, the `Fake` provider (`Fake::failing` for scripted outages) and a canned weather reading, then checks the four exit criteria over every delivered event's explain chain. `scripts/acceptance.py` runs `scenarios/week_basic.yaml` inside the container on each pass.
+
 ### Preview, demo and scenarios (M1-09)
 
 `core/src/demo.rs` runs the intake decision (`policy::evaluate` without history + `registry.route`) and the driver `render` for the exact `DeliveryRequest` that `inject` stores (`delivery_request`, `delivery_id = event_id`), without opening the database or touching a transport. Its bytes therefore equal what `claim` renders and the transport sends; `Core::rendered_digest` exposes the stored payload only as SHA-256 and byte count so `demo printer --wait` can compare without reading text. Scenario files (`scenarios/*.yaml`, at most 64 KiB and 20 events) hold Event-contract events with fixed IDs, so a second run or `scenario replay <name>` deduplicates. YAML parse errors are not echoed, as with `inject`. `--preview` output contains message text by design: it is an owner command run on demand; `status` and logs stay redacted.
@@ -89,4 +105,4 @@ Runtime is non-root, has a read-only image, no capabilities, no published ports,
 
 The worker updates a heartbeat each tick, including while paused. Health checks require a recent heartbeat; health does not imply the output destination is writable. A failed output path is surfaced through recorded failed delivery and status. Filesystem failures cannot erase an already committed input.
 
-M0 had no hardware adapter, hardware retry policy, scheduler, rate limiting, quiet hours, LLM, phone, server deployment, or future-device packages. M1 adds the printer transports, bounded pre-byte retry, dead letters, the per-instrument delivery gate and hourly/daily physical budgets. M2 adds the scheduler heartbeat, quiet hours, the communication budget and novelty.
+M0 had no hardware adapter, hardware retry policy, scheduler, rate limiting, quiet hours, LLM, phone, server deployment, or future-device packages. M1 adds the printer transports, bounded pre-byte retry, dead letters, the per-instrument delivery gate and hourly/daily physical budgets. M2 adds the scheduler heartbeat, quiet hours, the communication budget and novelty, the provider connector (host gateway, deterministic fallback), episodic memory with retention, three behaviours and the accelerated-week simulation.

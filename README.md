@@ -79,6 +79,36 @@ docker compose exec -T neith machinectl explain ce011e12-3fe1-46a2-9684-2fbc7268
 
 Before the first start of a build with schema 4, copy the database: `cp var/state/neith.db var/state/neith.db.schema3`.
 
+## Provider, behaviours and memory (M2-03, M2-05, M2-07)
+
+All keys live in `config/neith.toml` (every key optional; see `config/neith.example.toml` and [ADR 008](docs/decisions/008-compose-memory-retention-behaviours.md)): `[schedule]`, `[budget]`, `[novelty]` above, plus `[provider]`, `[retention]` and `[behaviours]`.
+
+- **Provider gateway.** Behaviour text is phrased by a provider; *when* something prints is decided by policy, never by the model. `connector = "disabled"` (default) prints deterministic Turkish fallback text; `"claude-code"` talks to the host gateway (`deploy/provider-gateway/`, a user systemd service running the unmodified `claude -p` under the owner's login; [ADR 007](docs/decisions/007-provider-connector-and-gateway.md)) over the socket `./var/run/provider.sock`, mounted at `/run/neith/provider.sock`. A timeout (`timeout_s`, default 60), an unavailable gateway or a limit falls back to the deterministic text. A non-empty `NEITH_PROVIDER` in `.env` overrides the file.
+- **Behaviours.** `daily_summary` (once a day at `daily_summary_at`, default 08:30: date, weekday, weather, yesterday's counts), `owner_reply` (every `owner.message`: the slip shows the message's first 60 characters and the reply; a message in quiet hours is answered at quiet end) and `pattern_notice` (the same observation suppressed as a repeat 3 times in 7 days gives one notice, then a 7-day cooldown). Autonomous behaviours count toward the daily budget.
+- **Memory.** Every policy decision writes an episode (spoken, suppressed or deferred; codes and a fingerprint hash, never text). A daily retention pass redacts owner text after 30 days and other text after 180, deletes episodes after 180 days, and writes one `retention` audit row with counts.
+
+```sh
+docker compose exec -T neith machinectl provider usage              # calls, tokens, cost, outcomes per local day and connector
+docker compose exec -T neith machinectl provider usage --since 24
+docker compose exec -T neith machinectl memory --kind suppressed 20  # newest episodes, redacted (private facts withheld)
+docker compose exec -T neith machinectl explain <event-id>           # event -> policy checks -> episodes -> behaviour trigger -> provider call -> attempts
+```
+
+## Accelerated week (M2-08)
+
+`machinectl simulate week <scenario.yaml> [--report <path>]` checks the four M2 exit criteria in seconds. It never opens `NEITH_DB`, the instrument config or the provider: it creates a throwaway database and a file simulator under `TMPDIR` (removed afterwards), uses the `fake` provider (outages via a failing fake) and a canned weather reading, and drives a virtual clock minute by minute through the same worker steps as `run` (schedule, compose, claim/dispatch). The report (JSON line on stdout; pretty JSON with `--report`) holds per-day counts by decision, deliveries, autonomous deliveries, owner replies, urgent and quiet-hour deliveries, behaviours and provider outcomes, plus `exercised` totals, the four `criteria` and `failures`; it has no message text. The exit code is non-zero when a criterion fails.
+
+1. `daily_limit`: per local day, autonomous deliveries per channel class stay within `autonomous_per_day` (and limited instruments within their 24-hour limit).
+2. `no_spam`: no autonomous fingerprint is delivered twice within the novelty window.
+3. `quiet_hours`: every delivery inside quiet hours is `urgent`; deferred replies print only after quiet end.
+4. `traceable`: every delivery has its explain chain (all policy checks passed, fingerprint, spoken episode, delivered attempt and receipt; for behaviours the trigger, `composed` audit row and provider call; for deferred rows the deferred episode and `policy_reevaluated`).
+
+```sh
+docker compose exec -T -e TMPDIR=/state neith machinectl simulate week scenarios/week_basic.yaml --report /state/week-report.json
+```
+
+The container's root is read-only, hence `TMPDIR=/state`. A week scenario has `name`, `start` (local `YYYY-MM-DDTHH:MM`), `days` (1–14), optional `step_minutes` (1–15) and `config` (the `config/neith.toml` sections over the defaults), and up to 200 `timeline` entries `{at: "D1 07:10" | "2026-11-02T07:10", event: {message, urgency, privacy, event_type} | owner_message: "…" | provider: down|up | repeat: {event, every_minutes, count}}` (at most 64 KiB; errors name the rule, never the value). See `scenarios/week_basic.yaml`.
+
 ## Owner dashboard (M2-04)
 
 A small local page for writing to Neith. `docker compose up -d` (or `make up`) starts it as the `dashboard` service next to the worker, on the same image and state; open <http://localhost:8080/>.

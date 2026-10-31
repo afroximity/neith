@@ -18,6 +18,7 @@ pub mod demo;
 pub mod instruments;
 pub mod memory;
 pub mod policy;
+pub mod simulate;
 pub mod weather;
 pub use behaviour::Composition;
 pub use clock::{Clock, VirtualClock};

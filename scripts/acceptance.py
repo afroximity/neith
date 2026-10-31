@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated M0/M1-05/M1-06/M2-01/M2-02/M2-03..07 acceptance, repeated twice. Keeps evidence under var/acceptance-* ."""
+"""Isolated M0/M1-05/M1-06/M2-01/M2-02/M2-03..08 acceptance, repeated twice. Keeps evidence under var/acceptance-* ."""
 import json
 import os
 from pathlib import Path
@@ -268,7 +268,35 @@ def scenario(number):
         assert ctl('explain', over['event_id'])['policy'][0]['checks'][-1]['passed'] is False
         leaked = json.dumps(evidence) + dc('logs', '--no-color', capture_output=True).stdout
         assert 'SENTINEL' not in leaked
-        print(f'Acceptance pass {number}: PASS (kill/recreate, queue, memory, pause, print, suppression, failure, retry, dedupe, dead letter, replay, delivery gate, audit, schema 5, owner reply via fake provider, provider usage, episodes, quiet hours, urgent, novelty, communication budget, deferral, explain)')
+        # M2-08: the accelerated week inside the container, beside the live worker.
+        # It uses its own throwaway database under TMPDIR, never NEITH_DB.
+        with sqlite3.connect(state / 'neith.db') as db:
+            rows_before = db.execute(f'select count(*) from events where {NOT_HEARTBEAT}').fetchone()[0]
+        db.close()
+        before = set(output.iterdir())
+        started = time.monotonic()
+        sim = dc('exec', '-T', '-e', 'TMPDIR=/state', 'neith', 'machinectl', 'simulate', 'week',
+                 'scenarios/week_basic.yaml', '--report', '/state/week-report.json', capture_output=True)
+        elapsed = time.monotonic() - started
+        summary = json.loads(sim.stdout.strip().splitlines()[-1])
+        report = json.loads((state / 'week-report.json').read_text())
+        assert report == summary
+        assert report['criteria'] == {'daily_limit': True, 'no_spam': True, 'quiet_hours': True, 'traceable': True}, report['failures']
+        assert report['passed'] is True and report['failures'] == [] and report['days'] == 7
+        assert all(sum(d['autonomous_delivered'].values()) <= 3 for d in report['per_day'])
+        for key in ('repeated_within_window', 'quiet_hours', 'communication_budget', 'deferred_quiet_hours',
+                    'delivered_urgent_in_quiet_hours', 'delivered_after_deferral', 'delivered_fallback_text'):
+            assert report['exercised'][key] >= 1, key
+        assert elapsed < 60, elapsed
+        assert 'musluğu' not in sim.stdout and 'toplantı' not in sim.stdout
+        evidence.append(json.dumps({'simulate_week': {k: report[k] for k in ('criteria', 'exercised', 'delivered', 'injected')},
+                                    'seconds': round(elapsed, 1)}))
+        assert not list(state.glob('neith-simulation-*'))
+        assert set(output.iterdir()) == before
+        with sqlite3.connect(state / 'neith.db') as db:
+            assert db.execute(f'select count(*) from events where {NOT_HEARTBEAT}').fetchone()[0] == rows_before
+        db.close()
+        print(f'Acceptance pass {number}: PASS (kill/recreate, queue, memory, pause, print, suppression, failure, retry, dedupe, dead letter, replay, delivery gate, audit, schema 5, owner reply via fake provider, provider usage, episodes, quiet hours, urgent, novelty, communication budget, deferral, explain, simulated week: 4 exit criteria)')
     finally:
         output.chmod(0o700)
         (root / 'transcript.json').write_text(json.dumps(evidence, indent=2))

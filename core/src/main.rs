@@ -11,6 +11,7 @@ fn run() -> Result<()> {
         println!("machinectl dashboard   (owner page on 0.0.0.0:8080; Compose publishes it on 127.0.0.1:8080 only)");
         println!("machinectl provider usage [--since <hours>] | memory [--kind <kind>] [N]");
         println!("machinectl scenario run <file.yaml> [--preview] | scenario replay <name> | demo printer [--preview] [--wait <seconds>]");
+        println!("machinectl simulate week <scenario.yaml> [--report <path>]   (throwaway database under TMPDIR, fake provider, file simulator)");
         println!("  --preview renders without storing or sending and prints the message text (owner command; status and logs never show it)");
         return Ok(());
     }
@@ -26,6 +27,15 @@ fn run() -> Result<()> {
             .get(&args[1])
             .ok_or_else(|| anyhow::anyhow!("unknown instrument ID"))?;
         println!("{}", instrument.probe_report()?);
+        return Ok(());
+    }
+    if command == "simulate" {
+        // Never opens `NEITH_DB`, the instrument config or the provider: the
+        // simulation brings its own (M2-08). Non-zero exit when a criterion fails.
+        ensure!(
+            neith_core::simulate::command(&args)?,
+            "simulation failed an exit criterion"
+        );
         return Ok(());
     }
     let arguments_ok = match command {

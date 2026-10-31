@@ -1,0 +1,98 @@
+# M2-08 accelerated week: the roadmap's four M2 exit criteria under the owner
+# defaults (Europe/Istanbul, quiet hours 23:00-08:00, 3 autonomous prints per
+# day, 24 h novelty window, daily summary 08:30, pattern notice on).
+#   machinectl simulate week scenarios/week_basic.yaml [--report <path>]
+# Runs against a throwaway database, the file simulator and the fake provider;
+# nothing reaches NEITH_DB or a printer. Times: "D<n> HH:MM" local, day 1 = start.
+name: week_basic
+description: Owner messages day and night, a repeated observation, urgent and normal night events, budget overflow, a 6-hour provider outage, daily summaries.
+start: "2026-11-02T00:00"
+days: 7
+step_minutes: 1
+timeline:
+  # Monday: summary, a reply, a leak repeated every 10 minutes for 2 hours
+  # (one print, then suppression and one pattern notice), then budget overflow.
+  - at: "D1 09:15"
+    owner_message: "Günaydın Neith, bugün işler yoğun."
+  - at: "D1 10:00"
+    repeat:
+      event: {message: "Mutfak musluğu damlıyor."}
+      every_minutes: 10
+      count: 12
+  - at: "D1 13:00"
+    event: {message: "Kargo kapıya bırakıldı."}
+  - at: "D1 15:00"
+    event: {message: "Salon penceresi açık kaldı."}
+  - at: "D1 17:00"
+    event: {message: "Çamaşır makinesi bitti."}
+  - at: "D1 23:30"
+    owner_message: "Yarın sabah toplantı var, hatırlat."
+  # Tuesday night: urgent passes, normal is suppressed; the deferred reply
+  # prints at 08:00; the leak again inside the novelty window stays quiet.
+  - at: "D2 02:10"
+    event: {message: "Bodrumda su baskını sensörü tetiklendi.", urgency: urgent}
+  - at: "D2 03:00"
+    event: {message: "Balkon kapısı rüzgârla çarptı."}
+  - at: "D2 09:00"
+    event: {message: "MUTFAK  musluğu damlıyor."}
+  - at: "D2 12:00"
+    event: {message: "Posta kutusunda fatura var."}
+  # Wednesday: provider outage 06:00-12:00 (summary and a reply use the
+  # fallback text), then the provider is back.
+  - at: "D3 06:00"
+    provider: down
+  - at: "D3 11:00"
+    owner_message: "Öğle yemeği için ne önerirsin?"
+  - at: "D3 11:30"
+    event: {message: "Çöp kamyonu geçti."}
+  - at: "D3 12:00"
+    provider: up
+  - at: "D3 14:00"
+    event: {message: "Kombi basıncı düşük."}
+  - at: "D3 15:00"
+    event: {message: "Komşu zili çaldı."}
+  - at: "D3 18:00"
+    owner_message: "Akşam ne pişirsem?"
+  # Thursday: a repeat that runs into quiet hours; a late owner message.
+  - at: "D4 22:30"
+    repeat:
+      event: {message: "Kapı zili çaldı."}
+      every_minutes: 15
+      count: 8
+  - at: "D4 23:50"
+    owner_message: "Yarın erken kalkacağım."
+  # Friday: a message a minute before quiet end, a low-urgency note, five
+  # observations in 40 minutes against the daily budget.
+  - at: "D5 07:59"
+    owner_message: "Kahve hazır mı?"
+  - at: "D5 09:00"
+    event: {message: "Bahçe sulaması başladı."}
+  - at: "D5 09:10"
+    event: {message: "Garaj kapısı kapandı."}
+  - at: "D5 09:20"
+    event: {message: "Buzdolabı kapağı açık."}
+  - at: "D5 09:30"
+    event: {message: "Robot süpürge şarjda."}
+  - at: "D5 09:40"
+    event: {message: "Fırın ısındı."}
+  - at: "D5 10:00"
+    event: {message: "Pil seviyesi normal.", urgency: low}
+  # Saturday night: an urgent event and its immediate repeat (novelty also
+  # holds for urgent); a private observation has no private channel.
+  - at: "D6 01:00"
+    event: {message: "Duman dedektörü alarm verdi.", urgency: urgent}
+  - at: "D6 01:05"
+    event: {message: "Duman dedektörü alarm verdi.", urgency: urgent}
+  - at: "D6 10:00"
+    event: {message: "Özel not.", privacy: private}
+  - at: "D6 23:15"
+    event: {message: "Sokakta gürültü var."}
+  # Sunday: the doorbell repeats again outside the window: one print and,
+  # with Thursday's suppression, a pattern notice.
+  - at: "D7 12:00"
+    repeat:
+      event: {message: "Kapı zili çaldı."}
+      every_minutes: 10
+      count: 4
+  - at: "D7 20:00"
+    owner_message: "İyi geceler."
