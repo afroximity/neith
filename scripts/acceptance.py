@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated M0 acceptance, repeated twice. Keeps evidence under var/acceptance-* ."""
+"""Isolated M0/M1-05 acceptance, repeated twice. Keeps evidence under var/acceptance-* ."""
 import json
 import os
 from pathlib import Path
@@ -91,12 +91,36 @@ def scenario(number):
         assert inject(event)['result'] == 'deduplicated'
         assert ctl('status')['memory_records'] == 3
         assert len(list(output.glob('*/print.txt'))) == 2
+        # M1-05: a job left `dispatching` by a dead worker becomes a dead letter, not a resend.
+        in_doubt = dict(event, event_id=str(uuid.uuid4()))
+        inject(in_doubt)
+        assert wait_state(in_doubt['event_id'], 'delivered')['attempts'] == 1
+        before = set(output.iterdir())
+        dc('down', capture_output=True)
+        # Stands in for a kill mid-send; the Compose simulator cannot stall long enough.
+        with sqlite3.connect(state / 'neith.db') as db:
+            db.execute("update events set state='dispatching', dispatch_started=?, receipt=null where event_id=?",
+                       (time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), in_doubt['event_id']))
+        db.close()
+        dc('up', '-d', '--wait', capture_output=True)
+        started = dc('logs', '--no-color', capture_output=True).stdout
+        assert '"schema_version":2' in started and '"dead_letter":1' in started
+        row = wait_state(in_doubt['event_id'], 'dead_letter')
+        assert row['attempts'] == 2 and row['last_error'] == 'in_doubt'
+        time.sleep(1)
+        assert set(output.iterdir()) == before
+        replay = ctl('replay', in_doubt['event_id'])
+        assert replay['queued'] is True and replay['delivery_id'] != in_doubt['event_id']
+        assert wait_state(in_doubt['event_id'], 'delivered')['attempts'] == 3
+        new = set(output.iterdir()) - before
+        assert len(new) == 1 and next(iter(new)).name.endswith(replay['delivery_id'])
+        assert ctl('retry', in_doubt['event_id'])['queued'] is False
         logs = dc('logs', '--no-color', capture_output=True).stdout
         assert 'PRIVATE_SENTINEL' not in logs
         with sqlite3.connect(state / 'neith.db') as db:
-            assert db.execute('select count(*) from events').fetchone()[0] == 3
-            assert db.execute('select count(*) from attempts').fetchone()[0] == 3
-            assert db.execute('select count(*) from memory').fetchone()[0] == 3
+            assert db.execute('select count(*) from events').fetchone()[0] == 4
+            assert db.execute('select count(*) from attempts').fetchone()[0] == 6
+            assert db.execute('select count(*) from memory').fetchone()[0] == 4
             original = json.loads(db.execute('select body from events where event_id=?', (failed['event_id'],)).fetchone()[0])
             assert original == failed
         # Host-side inspection must not break a long-lived worker's next transaction.
@@ -104,8 +128,8 @@ def scenario(number):
         inject(after_inspection)
         assert wait_state(after_inspection['event_id'], 'delivered')['attempts'] == 1
         ctl('health')
-        assert len(list(output.glob('*/print.txt'))) == 3
-        print(f'Acceptance pass {number}: PASS (kill/recreate, queue, memory, pause, print, suppression, failure, retry, dedupe)')
+        assert len(list(output.glob('*/print.txt'))) == 5
+        print(f'Acceptance pass {number}: PASS (kill/recreate, queue, memory, pause, print, suppression, failure, retry, dedupe, dead letter, replay)')
     finally:
         output.chmod(0o700)
         (root / 'transcript.json').write_text(json.dumps(evidence, indent=2))

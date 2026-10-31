@@ -29,9 +29,13 @@ transport = { kind = "file" }            # optional: path = "/output/other"
 # driver = { kind = "escpos", paper = "80mm", codepage = "cp857" }
 # transport = { kind = "usb-lp", path = "/dev/neith-printer-1" }
 #
-# LAN (raw TCP / JetDirect):
+# LAN (raw TCP / JetDirect). Before each job the transport asks DLE EOT 1-4
+# and refuses to send if the printer is offline, the cover is open, the paper is
+# out or it reports an error (ADR 004). preflight = false skips that for printers
+# that do not answer DLE EOT. Options: port = 9100, write_timeout_ms = 10000
+# (100..30000), preflight = true, status_timeout_ms = 2000 (100..10000).
 # [[instrument]]
 # id = "printer-2"
 # channel_class = "print_private"
 # driver = { kind = "escpos", paper = "58mm", codepage = "cp857" }
-# transport = { kind = "tcp-raw", host = "192.168.1.50", port = 9100 }
+# transport = { kind = "tcp-raw", host = "192.168.1.50", port = 9100, preflight = true, status_timeout_ms = 2000 }

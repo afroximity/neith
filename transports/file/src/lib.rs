@@ -39,8 +39,8 @@ impl Transport for FileTransport {
         let request = job.request;
         ensure!(payload.body.len() <= self.max_bytes(), "payload too large");
         fs::create_dir_all(&self.output)?;
-        // Core serializes calls using a SQLite write transaction. A deterministic name
-        // allows recovery if publication succeeded but the database commit did not.
+        // Core's claim gives each job to one worker. A deterministic name allows
+        // recovery if publication succeeded but the database commit did not.
         let name = format!(
             "{}-{}",
             request.created_at.format("%Y%m%dT%H%M%S%.3fZ"),

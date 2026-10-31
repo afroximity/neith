@@ -1,7 +1,14 @@
 use neith_contracts::*;
 use neith_core::{should_speak, Core, Decision, FakeProvider, Registry};
 use neith_text_preview::TextPreview;
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::TcpListener,
+    path::{Path, PathBuf},
+    sync::{mpsc, Arc, Mutex},
+    time::Duration,
+};
 use tempfile::TempDir;
 
 /// The M0 simulator wiring: registry plus the output directory it writes to.
@@ -408,7 +415,7 @@ fn escpos_golden_profiles_and_file_artifacts() {
 }
 
 #[test]
-fn device_failures_are_recorded_with_codes_and_not_retried() {
+fn device_failures_are_recorded_with_codes_and_not_retried_when_backoff_is_empty() {
     let dir = TempDir::new().unwrap();
     let registry = Registry::from_toml(
         &format!(
@@ -422,6 +429,7 @@ fn device_failures_are_recorded_with_codes_and_not_retried() {
     .unwrap();
     assert_eq!(registry.describe()[0]["transport"], "usb-lp");
     let mut core = Core::open(&dir.path().join("neith.db")).unwrap();
+    core.set_retry_backoff(vec![]);
     core.inject(&event(), &registry, false).unwrap();
     assert!(core.tick(&registry).unwrap());
     let row = &core.status().unwrap()["events"][0];
@@ -466,4 +474,368 @@ fn device_failures_are_recorded_with_codes_and_not_retried() {
         dir.path()
     )
     .is_err());
+    assert!(Registry::from_toml(
+        &format!("{lan}transport = {{ kind = \"tcp-raw\", host = \"x\", preflight = false, status_timeout_ms = 100 }}\n"),
+        dir.path()
+    )
+    .is_ok());
+    assert!(Registry::from_toml(
+        &format!(
+            "{lan}transport = {{ kind = \"tcp-raw\", host = \"x\", status_timeout_ms = 10001 }}\n"
+        ),
+        dir.path()
+    )
+    .is_err());
+}
+
+// ---- M1-05: crash-safe dispatch, dead letter, replay, bounded retry ----
+
+fn row(core: &Core, i: usize) -> serde_json::Value {
+    core.status().unwrap()["events"][i].clone()
+}
+fn artifacts(output: &Path) -> Vec<String> {
+    fs::read_dir(output)
+        .map(|d| {
+            d.map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|n| !n.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+fn usb_missing(dir: &Path) -> Registry {
+    Registry::from_toml(
+        &format!(
+            "[[instrument]]\nid = \"printer-1\"\nchannel_class = \"print_public\"\n\
+             driver = {{ kind = \"escpos\", paper = \"80mm\", codepage = \"cp437\" }}\n\
+             transport = {{ kind = \"usb-lp\", path = \"{}\" }}\n",
+            dir.join("lp-missing").display()
+        ),
+        dir,
+    )
+    .unwrap()
+}
+fn tcp_registry(port: u16, dir: &Path) -> Registry {
+    Registry::from_toml(
+        &format!(
+            "[[instrument]]\nid = \"printer-1\"\nchannel_class = \"print_public\"\n\
+             driver = {{ kind = \"escpos\", paper = \"80mm\", codepage = \"cp437\", codepage_index = 0 }}\n\
+             transport = {{ kind = \"tcp-raw\", host = \"127.0.0.1\", port = {port}, write_timeout_ms = 1000, status_timeout_ms = 500 }}\n"
+        ),
+        dir,
+    )
+    .unwrap()
+}
+
+/// A fake LAN printer: answers `DLE EOT n` from the shared reply and reports, per
+/// connection, every other byte it received (the job body).
+fn status_responder(reply: Arc<Mutex<[u8; 4]>>) -> (u16, mpsc::Receiver<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut s = stream.unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut body = Vec::new();
+            // The transport asks DLE EOT 1..4 strictly in turn, then sends the body.
+            let answered = (1..=4u8).all(|n| {
+                let mut q = [0u8; 3];
+                s.read_exact(&mut q).is_ok()
+                    && q == [0x10, 0x04, n]
+                    && s.write_all(&[reply.lock().unwrap()[n as usize - 1]])
+                        .is_ok()
+            });
+            if answered {
+                let _ = s.read_to_end(&mut body);
+            }
+            if tx.send(body).is_err() {
+                return;
+            }
+        }
+    });
+    (port, rx)
+}
+
+#[test]
+fn crash_between_claim_and_complete_dead_letters_and_replays_once() {
+    let (dir, mut core, printer) = setup();
+    let id = event().event_id.to_string();
+    core.inject(&event(), &printer.registry, false).unwrap();
+    let claim = core.claim(&printer.registry).unwrap().unwrap();
+    assert_eq!(claim.attempt, 1);
+    // The worker dies after committing its intent and before (or during) the send.
+    drop(claim);
+    drop(core);
+    let mut core = Core::open(&dir.path().join("neith.db")).unwrap();
+    assert_eq!(row(&core, 0)["state"], "dispatching");
+    assert!(row(&core, 0)["dispatch_started"].is_string());
+    assert!(!core.tick(&printer.registry).unwrap()); // never resent automatically
+    assert!(artifacts(&printer.output).is_empty());
+    assert_eq!(core.recover().unwrap(), 1);
+    let r = row(&core, 0);
+    assert_eq!(r["state"], "dead_letter");
+    assert_eq!(r["attempts"], 1);
+    assert_eq!(r["last_error"], "in_doubt");
+    assert!(r["dispatch_started"].is_null());
+    assert!(!core.tick(&printer.registry).unwrap());
+    assert!(artifacts(&printer.output).is_empty());
+    let delivery_id = core.replay(&id).unwrap().unwrap();
+    assert_ne!(delivery_id, event().event_id);
+    assert!(core.tick(&printer.registry).unwrap());
+    let r = row(&core, 0);
+    assert_eq!(r["state"], "delivered");
+    assert_eq!(r["attempts"], 2);
+    let names = artifacts(&printer.output);
+    assert_eq!(names.len(), 1);
+    assert!(names[0].ends_with(&delivery_id.to_string()));
+    let receipt: DeliveryReceipt = serde_json::from_slice(
+        &fs::read(printer.output.join(&names[0]).join("receipt.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt.delivery_id, delivery_id);
+    assert_eq!(receipt.event_id, event().event_id);
+    assert_eq!(core.recover().unwrap(), 0);
+    let fresh = TempDir::new().unwrap();
+    assert_eq!(
+        Core::open(&fresh.path().join("neith.db"))
+            .unwrap()
+            .recover()
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn complete_after_recovery_is_a_no_op() {
+    let (dir, mut core, printer) = setup();
+    core.inject(&event(), &printer.registry, false).unwrap();
+    let claim = core.claim(&printer.registry).unwrap().unwrap();
+    // A second process recovers while the first is still sending.
+    let mut other = Core::open(&dir.path().join("neith.db")).unwrap();
+    assert_eq!(other.recover().unwrap(), 1);
+    let receipt = printer.deliver(&claim.request, &claim.payload).unwrap();
+    core.complete(claim, Ok(receipt)).unwrap();
+    let r = row(&core, 0);
+    assert_eq!(r["state"], "dead_letter");
+    assert_eq!(r["attempts"], 1);
+    assert_eq!(r["last_error"], "in_doubt");
+}
+
+#[test]
+fn pre_byte_failures_retry_with_bounded_backoff() {
+    let dir = TempDir::new().unwrap();
+    let registry = usb_missing(dir.path());
+    let mut core = Core::open(&dir.path().join("neith.db")).unwrap();
+    core.set_retry_backoff(vec![Duration::ZERO, Duration::ZERO]);
+    core.inject(&event(), &registry, false).unwrap();
+    for n in 1..=3 {
+        assert!(core.tick(&registry).unwrap());
+        let r = row(&core, 0);
+        assert_eq!(r["attempts"], n);
+        assert_eq!(r["last_error"], "device_missing");
+        assert_eq!(r["state"], if n < 3 { "pending" } else { "failed" });
+    }
+    assert!(!core.tick(&registry).unwrap());
+    assert_eq!(row(&core, 0)["attempts"], 3);
+
+    let dir = TempDir::new().unwrap();
+    let registry = usb_missing(dir.path());
+    let mut core = Core::open(&dir.path().join("neith.db")).unwrap();
+    core.set_retry_backoff(vec![Duration::from_secs(3600)]);
+    core.inject(&event(), &registry, false).unwrap();
+    assert!(core.tick(&registry).unwrap());
+    let r = row(&core, 0);
+    assert_eq!(r["state"], "pending");
+    assert!(r["next_attempt_at"].as_i64().unwrap() > chrono::Utc::now().timestamp() + 3000);
+    assert!(!core.tick(&registry).unwrap()); // not due yet
+    assert_eq!(row(&core, 0)["attempts"], 1);
+}
+
+#[test]
+fn post_byte_failure_is_terminal_even_with_backoff() {
+    // A real write_timeout cannot be provoked through Core: event messages are at
+    // most 2048 bytes and loopback buffers absorb far more (ADR 004). The transport
+    // test covers the stall; this one covers Core's classification of the code.
+    let dir = TempDir::new().unwrap();
+    let registry = tcp_registry(9, dir.path());
+    let mut core = Core::open(&dir.path().join("neith.db")).unwrap();
+    core.set_retry_backoff(vec![Duration::ZERO, Duration::ZERO]);
+    core.inject(&event(), &registry, false).unwrap();
+    let claim = core.claim(&registry).unwrap().unwrap();
+    core.complete(claim, Err("write_timeout")).unwrap();
+    let r = row(&core, 0);
+    assert_eq!(r["state"], "failed");
+    assert_eq!(r["attempts"], 1);
+    assert_eq!(r["last_error"], "write_timeout");
+    assert!(!core.tick(&registry).unwrap());
+}
+
+#[test]
+fn preflight_blocks_the_send_until_the_printer_recovers() {
+    let dir = TempDir::new().unwrap();
+    let reply = Arc::new(Mutex::new([0x16, 0x16, 0x12, 0x12])); // cover open
+    let (port, bodies) = status_responder(reply.clone());
+    let registry = tcp_registry(port, dir.path());
+    let mut core = Core::open(&dir.path().join("neith.db")).unwrap();
+    core.set_retry_backoff(vec![Duration::ZERO]);
+    core.inject(&event(), &registry, false).unwrap();
+    assert!(core.tick(&registry).unwrap());
+    let r = row(&core, 0);
+    assert_eq!(r["state"], "pending");
+    assert_eq!(r["last_error"], "cover_open");
+    assert!(r["next_attempt_at"].is_i64());
+    let wait = Duration::from_secs(5);
+    assert!(bodies.recv_timeout(wait).unwrap().is_empty());
+    *reply.lock().unwrap() = [0x16, 0x12, 0x12, 0x12];
+    assert!(core.tick(&registry).unwrap());
+    let r = row(&core, 0);
+    assert_eq!(r["state"], "delivered");
+    assert_eq!(r["attempts"], 2);
+    let rendered = registry
+        .get("printer-1")
+        .unwrap()
+        .render(&request(&event()))
+        .unwrap();
+    assert_eq!(bodies.recv_timeout(wait).unwrap(), rendered.body);
+    assert!(bodies.recv_timeout(Duration::from_millis(300)).is_err());
+    assert!(!core.tick(&registry).unwrap());
+}
+
+#[test]
+fn replay_and_retry_follow_the_state_rules() {
+    let (dir, mut core, printer) = setup();
+    let id = event().event_id.to_string();
+    let mut private = event();
+    private.event_id = uuid::Uuid::new_v4();
+    private.privacy = Privacy::Private;
+    core.inject(&private, &printer.registry, false).unwrap();
+    assert!(core
+        .replay(&private.event_id.to_string())
+        .unwrap()
+        .is_none()); // suppressed
+    core.pause(true).unwrap();
+    core.inject(&event(), &printer.registry, false).unwrap();
+    assert!(core.replay(&id).unwrap().is_none()); // pending
+    core.pause(false).unwrap();
+    assert!(core.tick(&printer.registry).unwrap());
+    assert_eq!(row(&core, 1)["state"], "delivered");
+    let replayed = core.replay(&id).unwrap().unwrap();
+    assert_eq!(row(&core, 1)["state"], "pending");
+    assert!(core.tick(&printer.registry).unwrap());
+    let names = artifacts(&printer.output);
+    assert_eq!(names.len(), 2);
+    assert!(names.iter().any(|n| n.ends_with(&replayed.to_string())));
+    assert_eq!(row(&core, 1)["attempts"], 2);
+    // retry is only for `failed`; an in-doubt job needs an explicit replay.
+    assert!(core.replay(&id).unwrap().is_some());
+    let claim = core.claim(&printer.registry).unwrap().unwrap();
+    drop(claim);
+    let mut restarted = Core::open(&dir.path().join("neith.db")).unwrap();
+    assert_eq!(restarted.recover().unwrap(), 1);
+    assert!(!restarted.retry(&id).unwrap());
+    assert_eq!(row(&restarted, 1)["state"], "dead_letter");
+    assert!(restarted.replay("not-an-event").unwrap().is_none());
+}
+
+#[test]
+fn schema_one_database_migrates_to_schema_two() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("neith.db");
+    let output = dir.path().join("output");
+    let e = event();
+    let req = request(&e);
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(include_str!("../migrations/001_initial.sql"))
+            .unwrap();
+        let receipt = DeliveryReceipt {
+            event_id: e.event_id,
+            delivery_id: e.event_id,
+            adapter_id: "simulated-printer-1".into(),
+            started_at: chrono::Utc::now(),
+            completed_at: chrono::Utc::now(),
+            result: AckLevel::Stored,
+            artifact: Some("x".into()),
+        };
+        let attempt = DeliveryAttempt {
+            event_id: e.event_id,
+            delivery_id: e.event_id,
+            adapter_id: "simulated-printer-1".into(),
+            started_at: receipt.started_at,
+            completed_at: receipt.completed_at,
+            result: "delivered".into(),
+            error_code: None,
+        };
+        let memory = MemoryRecord {
+            event_id: e.event_id,
+            observed_at: chrono::Utc::now(),
+            kind: "witness_recorded".into(),
+        };
+        db.execute(
+            "INSERT INTO events(event_id,body,state,decision,instrument,request,receipt) VALUES (?1,?2,'delivered','eligible_public_observation','simulated-printer-1',?3,?4)",
+            rusqlite::params![
+                e.event_id.to_string(),
+                serde_json::to_string(&e).unwrap(),
+                serde_json::to_string(&req).unwrap(),
+                serde_json::to_string(&receipt).unwrap()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO attempts(event_id,body) VALUES (?1,?2)",
+            rusqlite::params![
+                e.event_id.to_string(),
+                serde_json::to_string(&attempt).unwrap()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO memory VALUES (?1,?2)",
+            rusqlite::params![
+                e.event_id.to_string(),
+                serde_json::to_string(&memory).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    let mut core = Core::open(&path).unwrap();
+    assert!(core.foreign_keys_enabled().unwrap());
+    let status = core.status().unwrap();
+    assert_eq!(status["memory_records"], 1);
+    assert_eq!(status["events"][0]["state"], "delivered");
+    assert_eq!(status["events"][0]["attempts"], 1);
+    assert!(status["events"][0]["next_attempt_at"].is_null());
+    let registry = Registry::simulator(&output);
+    let mut next = event();
+    next.event_id = uuid::Uuid::new_v4();
+    assert!(core.inject(&next, &registry, false).unwrap());
+    assert!(core.tick(&registry).unwrap());
+    let status = core.status().unwrap();
+    assert_eq!(status["events"][1]["state"], "delivered");
+    assert_eq!(status["memory_records"], 2);
+    assert_eq!(artifacts(&output).len(), 1);
+    drop(core);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    let (body, receipt): (String, String) = db
+        .query_row(
+            "SELECT body,receipt FROM events WHERE event_id=?1",
+            [e.event_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Event>(&body).unwrap(), e);
+    assert!(receipt.contains("simulated-printer-1"));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM attempts", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    // Opening again is a no-op on schema 2.
+    drop(db);
+    assert!(Core::open(&path).is_ok());
 }

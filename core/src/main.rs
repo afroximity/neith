@@ -7,10 +7,10 @@ fn run() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("help");
     if command == "help" {
-        println!("machinectl run | inject <json-file|-> | status | instruments | pause | resume | retry <event-id> | health");
+        println!("machinectl run | inject <json-file|-> | status | instruments | pause | resume | retry <event-id> | replay <event-id> | health");
         return Ok(());
     }
-    let expected = if matches!(command, "inject" | "retry") {
+    let expected = if matches!(command, "inject" | "retry" | "replay") {
         2
     } else {
         1
@@ -41,8 +41,11 @@ fn run() -> Result<()> {
         "run" => {
             println!(
                 "{}",
-                json!({"action":"started","schema_version":1,"provider":provider,"instrument_config":config_source})
+                json!({"action":"started","schema_version":2,"provider":provider,"instrument_config":config_source})
             );
+            // Exactly one `run` worker per database: jobs left `dispatching` by a
+            // dead worker become dead letters here, never automatic resends.
+            core.recover()?;
             loop {
                 core.tick(&registry)?;
                 thread::sleep(Duration::from_millis(250));
@@ -78,6 +81,17 @@ fn run() -> Result<()> {
                 "{}",
                 json!({"action":"retry","queued":core.retry(&id.to_string())?})
             );
+        }
+        "replay" => {
+            let id =
+                uuid::Uuid::parse_str(&args[1]).map_err(|_| anyhow::anyhow!("invalid event ID"))?;
+            let out = match core.replay(&id.to_string())? {
+                Some(delivery_id) => {
+                    json!({"action":"replay","queued":true,"delivery_id":delivery_id})
+                }
+                None => json!({"action":"replay","queued":false}),
+            };
+            println!("{out}");
         }
         "health" => ensure!(core.healthy()?, "worker heartbeat stale"),
         _ => bail!("unknown command; run machinectl help"),

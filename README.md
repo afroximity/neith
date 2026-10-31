@@ -43,7 +43,9 @@ docker compose exec -T neith machinectl instruments
 
 LAN instruments (network printers, the telephone adapter) live on an isolated host Ethernet network, `10.10.10.0/24`, served by `deploy/network/`; see [device network](docs/neith-device-network.md).
 
-Receipts for devices say `submitted`: the printer accepted the bytes; paper output is not confirmed. Failures are recorded with a code (`device_missing`, `paper_out`, `connection_refused`, `write_timeout`, ...) in `machinectl status` and are not retried automatically. M1 does not yet have crash-safe dispatch or output budgets: do not leave a physical printer configured unattended.
+Receipts for devices say `submitted`: the printer accepted the bytes; paper output is not confirmed. Before sending, `tcp-raw` asks the printer for its status (`DLE EOT`) and refuses to send when it is offline, the cover is open, the paper is out or it reports an error. Failures are recorded with a code (`device_missing`, `cover_open`, `paper_out`, `connection_refused`, `write_timeout`, ...) in `machinectl status`. Failures known to happen before any byte reaches the device are retried automatically twice (after 15 s and 60 s); all others are terminal. A job interrupted mid-send by a crash becomes a `dead_letter` at the next start and is never resent automatically ([ADR 004](docs/decisions/004-crash-safe-dispatch.md)). M1 does not yet have per-instrument enable or output budgets: do not leave a physical printer configured unattended.
+
+Before the first start of a build with schema 2 (M1-05), keep a copy of the old database: `cp var/state/neith.db var/state/neith.db.schema1`. Older binaries refuse a schema-2 database; rollback is stop, restore the copy, start the old image.
 
 ## Operate and verify
 
@@ -66,13 +68,14 @@ docker compose down
 
 Shortcuts: `make up`, `make sample`, `make status`, `make pause`, `make resume`, `make down`. `make test` runs tests in a container with networking disabled, so tests never depend on the network. With Rust 1.90 installed, equivalent checks are `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `cargo test --locked --workspace`.
 
-Delivery failure is terminal until an operator repairs the output directory and explicitly requests a retry:
+A failed delivery stays failed until an operator repairs the cause and explicitly requests a retry. An in-doubt (`dead_letter`) or already delivered job can be printed again with an explicit replay:
 
 ```sh
-docker compose exec -T neith machinectl retry ce011e12-3fe1-46a2-9684-2fbc72684b81
+docker compose exec -T neith machinectl retry ce011e12-3fe1-46a2-9684-2fbc72684b81   # failed -> pending, same delivery ID
+docker compose exec -T neith machinectl replay ce011e12-3fe1-46a2-9684-2fbc72684b81  # failed/dead_letter/delivered -> pending, new delivery ID
 ```
 
-This changes only a failed event back to pending; it does not replay delivered or suppressed events. There is no automatic retry loop. Original observations, decisions, rendered payloads, attempts, and successful receipts are retained in `var/state/neith.db`. Status and logs show metadata only; the database itself contains original private observations and must remain protected. Never commit or share `var/`.
+`retry` changes only a failed event back to pending. `replay` never applies to suppressed or pending events. Automatic retry is limited to pre-byte device failures (see above). Original observations, decisions, rendered payloads, attempts, and successful receipts are retained in `var/state/neith.db`. Status and logs show metadata only; the database itself contains original private observations and must remain protected. Never commit or share `var/`.
 
 ## Milestone 0 boundaries
 

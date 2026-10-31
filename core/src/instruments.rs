@@ -120,7 +120,18 @@ enum TransportConfig {
         port: u16,
         #[serde(default = "default_write_timeout_ms")]
         write_timeout_ms: u64,
+        /// Query `DLE EOT 1..4` and refuse to send unless the printer can print (ADR 004).
+        #[serde(default = "default_preflight")]
+        preflight: bool,
+        #[serde(default = "default_status_timeout_ms")]
+        status_timeout_ms: u64,
     },
+}
+fn default_preflight() -> bool {
+    true
+}
+fn default_status_timeout_ms() -> u64 {
+    2_000
 }
 fn default_write_timeout_ms() -> u64 {
     10_000
@@ -129,10 +140,17 @@ fn default_tcp_port() -> u16 {
     9100
 }
 fn write_timeout(ms: u64) -> Result<Duration> {
-    // Core holds its SQLite transaction through `send`; keep device waits short.
+    // A worker is busy for the whole send; keep device waits short.
     ensure!(
         (100..=30_000).contains(&ms),
         "write_timeout_ms must be 100..=30000"
+    );
+    Ok(Duration::from_millis(ms))
+}
+fn status_timeout(ms: u64) -> Result<Duration> {
+    ensure!(
+        (100..=10_000).contains(&ms),
+        "status_timeout_ms must be 100..=10000"
     );
     Ok(Duration::from_millis(ms))
 }
@@ -254,6 +272,8 @@ impl Registry {
                     host,
                     port,
                     write_timeout_ms,
+                    preflight,
+                    status_timeout_ms,
                 } => {
                     ensure!(!host.is_empty() && port != 0, "tcp-raw needs host and port");
                     Box::new(TcpRaw {
@@ -261,6 +281,8 @@ impl Registry {
                         port,
                         connect_timeout: Duration::from_secs(3),
                         write_timeout: write_timeout(write_timeout_ms)?,
+                        preflight,
+                        status_timeout: status_timeout(status_timeout_ms)?,
                     })
                 }
             };
