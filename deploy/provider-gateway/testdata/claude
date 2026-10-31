@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Fake `claude` for gateway tests. The mode is the first word of the prompt on stdin:
+ok, long, error, limit, login, sleep, garbage, crash. It records argv and environment
+variable names (not values) in its working directory as invocation.json."""
+import json
+import os
+import sys
+import time
+
+prompt = sys.stdin.read()
+mode = prompt.split()[0] if prompt.split() else "ok"
+with open("invocation.json", "w", encoding="utf-8") as f:
+    json.dump({"argv": sys.argv[1:], "env": sorted(os.environ), "cwd": os.getcwd(),
+               "config_dir": os.environ.get("CLAUDE_CONFIG_DIR")}, f)
+
+usage = {"input_tokens": 3, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 20,
+         "output_tokens": 12}
+model_usage = {"claude-small": {"outputTokens": 1}, "claude-main": {"outputTokens": 12}}
+
+
+def result(text, is_error=False, subtype="success", status=None):
+    out = {"type": "result", "subtype": subtype, "is_error": is_error, "duration_ms": 1234,
+           "result": text, "total_cost_usd": 0.0042, "usage": usage, "modelUsage": model_usage}
+    if status is not None:
+        out["api_error_status"] = status
+    print(json.dumps(out))
+
+
+if mode == "ok":
+    result("Bugün 31 Ekim.\r\n\x07Hava açık.")
+elif mode == "slow":
+    time.sleep(1)
+    result("Yavaş ama tamam.")
+elif mode == "long":
+    result("ğ" * 500)
+elif mode == "error":
+    result("Something failed", is_error=True, subtype="error_during_execution")
+elif mode == "limit":
+    result("Claude AI usage limit reached", is_error=True, status=429)
+elif mode == "login":
+    result("Invalid API key · Please run /login", is_error=True)
+elif mode == "sleep":
+    time.sleep(30)
+    result("too late")
+elif mode == "sleepchild":
+    import subprocess
+    child = subprocess.Popen(["sleep", "30"])
+    with open("child.pid", "w", encoding="utf-8") as f:
+        f.write(str(child.pid))
+    time.sleep(30)
+elif mode == "garbage":
+    print("this is not json")
+elif mode == "crash":
+    sys.exit(3)
