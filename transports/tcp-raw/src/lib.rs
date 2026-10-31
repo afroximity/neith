@@ -37,9 +37,9 @@ fn is_status_byte(b: u8) -> bool {
 
 /// Decodes `DLE EOT 1..4` replies in a fixed order; the first match wins.
 fn decode_status(r: [u8; 4]) -> Result<(), &'static str> {
-    if r[0] & 0x08 != 0 {
-        return Err("printer_offline");
-    }
+    // Most specific cause first: an open cover also reads as paper out and offline,
+    // and paper out also sets offline (XPrinter, 2026-10-31 drills: `1e 36 12 72`,
+    // `1e 32 12 72`). Offline alone comes last.
     if r[1] & 0x04 != 0 {
         return Err("cover_open");
     }
@@ -49,6 +49,9 @@ fn decode_status(r: [u8; 4]) -> Result<(), &'static str> {
     }
     if r[2] & 0x6c != 0 {
         return Err("printer_error");
+    }
+    if r[0] & 0x08 != 0 {
+        return Err("printer_offline");
     }
     Ok(())
 }
@@ -337,6 +340,8 @@ mod tests {
             ([0x16, 0x16, 0x12, 0x12], Some("cover_open")),
             ([0x16, 0x12, 0x12, 0x72], Some("paper_out")),
             ([0x16, 0x12, 0x52, 0x12], Some("printer_error")),
+            ([0x1e, 0x32, 0x12, 0x72], Some("paper_out")), // live: paper removed
+            ([0x1e, 0x36, 0x12, 0x72], Some("cover_open")), // live: cover open
             ([0x00, 0x12, 0x12, 0x12], Some("status_invalid")),
         ] {
             let (port, server) = responder(Some(reply));
