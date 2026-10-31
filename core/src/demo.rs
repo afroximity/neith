@@ -247,7 +247,7 @@ fn demo(
     let id = event.event_id.to_string();
     let deadline = Instant::now() + Duration::from_secs(secs);
     let row = loop {
-        let status = core.status()?;
+        let status = core.status(registry)?;
         let row = status["events"]
             .as_array()
             .and_then(|rows| rows.iter().find(|r| r["event_id"] == id.as_str()))
@@ -261,7 +261,8 @@ fn demo(
     };
     let mut out = json!({"action":"demo_result","event_id":id,"state":row["state"],
                          "decision":row["decision"],"attempts":row["attempts"],
-                         "last_error":row["last_error"]});
+                         "last_error":row["last_error"],
+                         "waiting":row["waiting"]});
     if row["state"] == "delivered" {
         let stored = core.rendered_digest(&id)?;
         let previewed = outcome

@@ -7,6 +7,12 @@
 #
 # channel_class: print_public  (public content only)
 #                print_private (private content; never falls back to public)
+#
+# Delivery gate (ADR 005): physical instruments (every transport except "file")
+# start disabled; nothing prints until `machinectl delivery enable <id>`.
+# Budget: optional limits = { per_hour = N, per_day = N } (1..1000 each,
+# per_hour <= per_day), rolling windows. Physical default: 10/hour, 40/day;
+# simulators are unlimited unless configured. Over-budget jobs wait as pending.
 
 [[instrument]]
 id = "simulated-printer-1"
@@ -28,6 +34,7 @@ transport = { kind = "file" }            # optional: path = "/output/other"
 # channel_class = "print_public"
 # driver = { kind = "escpos", paper = "80mm", codepage = "cp857" }
 # transport = { kind = "usb-lp", path = "/dev/neith-printer-1" }
+# limits = { per_hour = 10, per_day = 40 }
 #
 # LAN (raw TCP / JetDirect). Before each job the transport asks DLE EOT 1-4
 # and refuses to send if the printer is offline, the cover is open, the paper is

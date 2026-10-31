@@ -129,6 +129,8 @@ fn preview_matches_file_delivery_for_demo_and_scenario() {
     let out = dir.path().join("out");
     let registry = escpos_file(&out);
     let mut core = Core::open(&dir.path().join("neith.db")).unwrap();
+    // Physical instruments start disabled (M1-06).
+    core.set_delivery(&registry, "printer-1", true).unwrap();
     let mut events = printer_poc().events;
     events.push(demo_event(chrono::Utc::now()));
     for event in &events {
@@ -203,6 +205,8 @@ fn preview_matches_tcp_raw_delivery() {
     )
     .unwrap();
     let mut core = Core::open(&dir.path().join("neith.db")).unwrap();
+    // Physical instruments start disabled (M1-06).
+    core.set_delivery(&registry, "printer-1", true).unwrap();
     let mut events = printer_poc().events;
     events.push(demo_event(chrono::Utc::now()));
     for event in &events {
@@ -250,7 +254,10 @@ fn replay_deduplicates_and_prints_once() {
     let mut core = Core::open(&db).unwrap();
     assert!(!core.tick(&registry).unwrap());
     assert_eq!(artifacts(&out).len(), 1);
-    assert_eq!(core.status().unwrap()["events"][0]["state"], "delivered");
+    assert_eq!(
+        core.status(&registry).unwrap()["events"][0]["state"],
+        "delivered"
+    );
 }
 
 #[test]
@@ -317,8 +324,11 @@ fn demo_wait_reports_same_content_once_delivered() {
     .unwrap();
     worker.join().unwrap();
     let core = Core::open(&db).unwrap();
-    assert_eq!(core.status().unwrap()["events"][0]["state"], "delivered");
-    let id = core.status().unwrap()["events"][0]["event_id"]
+    assert_eq!(
+        core.status(&registry).unwrap()["events"][0]["state"],
+        "delivered"
+    );
+    let id = core.status(&registry).unwrap()["events"][0]["event_id"]
         .as_str()
         .unwrap()
         .to_string();

@@ -26,6 +26,39 @@ struct InstrumentConfig {
     channel_class: ChannelClass,
     driver: DriverConfig,
     transport: TransportConfig,
+    #[serde(default)]
+    limits: Option<LimitsConfig>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitsConfig {
+    per_hour: u32,
+    per_day: u32,
+}
+
+/// Rolling physical output budget for one instrument (ADR 005).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub per_hour: u32,
+    pub per_day: u32,
+}
+impl Limits {
+    /// Default for physical instruments without a `limits` entry.
+    pub const PHYSICAL_DEFAULT: Limits = Limits {
+        per_hour: 10,
+        per_day: 40,
+    };
+    pub fn new(per_hour: u32, per_day: u32) -> Result<Self> {
+        ensure!(
+            (1..=1000).contains(&per_hour) && (1..=1000).contains(&per_day),
+            "limits must be 1..=1000"
+        );
+        ensure!(
+            per_hour <= per_day,
+            "limits.per_hour must not exceed per_day"
+        );
+        Ok(Self { per_hour, per_day })
+    }
 }
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
@@ -160,6 +193,7 @@ pub struct Instrument {
     pub channel_class: ChannelClass,
     driver: Box<dyn Driver>,
     transport: Box<dyn Transport>,
+    limits: Option<Limits>,
 }
 impl Instrument {
     pub fn new(
@@ -181,7 +215,22 @@ impl Instrument {
             channel_class,
             driver,
             transport,
+            limits: None,
         })
+    }
+    /// Sets an explicit budget (otherwise physical instruments get the default).
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = Some(limits);
+        self
+    }
+    /// Whether output reaches a real device: every transport except `file`.
+    pub fn physical(&self) -> bool {
+        self.transport.kind() != "file"
+    }
+    /// The effective budget; `None` means unlimited (simulators by default).
+    pub fn limits(&self) -> Option<Limits> {
+        self.limits
+            .or_else(|| self.physical().then_some(Limits::PHYSICAL_DEFAULT))
     }
     pub fn render(&self, request: &DeliveryRequest) -> Result<RenderedPayload> {
         self.driver.render(request)
@@ -220,8 +269,12 @@ impl Instrument {
                   "code": s.code, "detail": s.detail}))
     }
     fn describe(&self) -> Value {
+        let limits = self
+            .limits()
+            .map(|l| json!({"per_hour": l.per_hour, "per_day": l.per_day}));
         json!({"id": self.id, "channel_class": self.channel_class.as_str(),
-               "driver": self.driver.kind(), "transport": self.transport.kind()})
+               "driver": self.driver.kind(), "transport": self.transport.kind(),
+               "physical": self.physical(), "limits": limits})
     }
 }
 
@@ -254,6 +307,7 @@ impl Registry {
                 transport: Box::new(FileTransport {
                     output: output.into(),
                 }),
+                limits: None,
             }],
         }
     }
@@ -297,7 +351,11 @@ impl Registry {
                     })
                 }
             };
-            instruments.push(Instrument::new(&c.id, c.channel_class, driver, transport)?);
+            let mut instrument = Instrument::new(&c.id, c.channel_class, driver, transport)?;
+            if let Some(l) = c.limits {
+                instrument = instrument.with_limits(Limits::new(l.per_hour, l.per_day)?);
+            }
+            instruments.push(instrument);
         }
         Self::new(instruments)
     }
@@ -316,6 +374,9 @@ impl Registry {
     }
     pub fn get(&self, id: &str) -> Option<&Instrument> {
         self.instruments.iter().find(|i| i.id == id)
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &Instrument> {
+        self.instruments.iter()
     }
     pub fn describe(&self) -> Value {
         Value::Array(self.instruments.iter().map(Instrument::describe).collect())

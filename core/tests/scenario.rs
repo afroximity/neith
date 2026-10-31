@@ -93,8 +93,8 @@ fn end_to_end_restart_pause_dedupe_and_private_suppression() {
     assert!(!printer.output.exists());
     drop(core);
     let mut core = Core::open(&dir.path().join("neith.db")).unwrap();
-    assert_eq!(core.status().unwrap()["paused"], true);
-    assert_eq!(core.status().unwrap()["memory_records"], 1);
+    assert_eq!(core.status(&printer.registry).unwrap()["paused"], true);
+    assert_eq!(core.status(&printer.registry).unwrap()["memory_records"], 1);
     core.pause(false).unwrap();
     assert!(core.tick(&printer.registry).unwrap());
     assert!(!core.inject(&event(), &printer.registry, false).unwrap());
@@ -106,7 +106,7 @@ fn end_to_end_restart_pause_dedupe_and_private_suppression() {
     private.payload.message = "PRIVATE-CONTENT-MUST-NOT-LEAK".into();
     core.inject(&private, &printer.registry, false).unwrap();
     assert!(!core.tick(&printer.registry).unwrap());
-    let status = core.status().unwrap();
+    let status = core.status(&printer.registry).unwrap();
     assert_eq!(status["events"][0]["state"], "delivered");
     assert_eq!(status["events"][0]["attempts"], 1);
     assert_eq!(status["events"][1]["state"], "suppressed");
@@ -139,15 +139,24 @@ fn failure_preserves_source_and_can_be_retried_once_repaired() {
     fs::write(&printer.output, "not a directory").unwrap();
     core.inject(&event(), &printer.registry, false).unwrap();
     core.tick(&printer.registry).unwrap();
-    assert_eq!(core.status().unwrap()["events"][0]["state"], "failed");
+    assert_eq!(
+        core.status(&printer.registry).unwrap()["events"][0]["state"],
+        "failed"
+    );
     assert!(!core.tick(&printer.registry).unwrap()); // no retry loop
     drop(core);
     let mut core = Core::open(&dir.path().join("neith.db")).unwrap();
     fs::remove_file(&printer.output).unwrap();
     assert!(core.retry(&event().event_id.to_string()).unwrap());
     core.tick(&printer.registry).unwrap();
-    assert_eq!(core.status().unwrap()["events"][0]["attempts"], 2);
-    assert_eq!(core.status().unwrap()["events"][0]["state"], "delivered");
+    assert_eq!(
+        core.status(&printer.registry).unwrap()["events"][0]["attempts"],
+        2
+    );
+    assert_eq!(
+        core.status(&printer.registry).unwrap()["events"][0]["state"],
+        "delivered"
+    );
     assert!(!core.retry(&event().event_id.to_string()).unwrap());
     assert_eq!(fs::read_dir(&printer.output).unwrap().count(), 1);
     let db = rusqlite::Connection::open(dir.path().join("neith.db")).unwrap();
@@ -166,7 +175,10 @@ fn artifact_published_before_database_commit_is_reused() {
     core.tick(&printer.registry).unwrap();
     assert_eq!(printer.deliver(&req, &payload).unwrap(), first);
     assert_eq!(fs::read_dir(&printer.output).unwrap().count(), 1);
-    assert_eq!(core.status().unwrap()["events"][0]["attempts"], 1);
+    assert_eq!(
+        core.status(&printer.registry).unwrap()["events"][0]["attempts"],
+        1
+    );
 }
 #[test]
 fn conflicting_event_id_is_rejected_and_fake_provider_is_optional() {
@@ -179,7 +191,7 @@ fn conflicting_event_id_is_rejected_and_fake_provider_is_optional() {
         FakeProvider.intent(&event().payload, Privacy::Public).text,
         event().payload.message
     );
-    assert_eq!(core.status().unwrap()["memory_records"], 1);
+    assert_eq!(core.status(&printer.registry).unwrap()["memory_records"], 1);
 }
 #[test]
 fn simulator_rejects_private_and_detects_damaged_artifacts() {
@@ -216,7 +228,10 @@ fn concurrent_workers_publish_one_job() {
         .count();
     assert_eq!(completed, 1);
     assert_eq!(fs::read_dir(&printer.output).unwrap().count(), 1);
-    assert_eq!(core.status().unwrap()["events"][0]["attempts"], 1);
+    assert_eq!(
+        core.status(&printer.registry).unwrap()["events"][0]["attempts"],
+        1
+    );
 }
 
 #[test]
@@ -325,7 +340,7 @@ fn missing_config_uses_simulator_and_private_routes_only_to_private_class() {
     private.privacy = Privacy::Private;
     core.inject(&private, &registry, false).unwrap();
     assert!(core.tick(&registry).unwrap());
-    let status = core.status().unwrap();
+    let status = core.status(&registry).unwrap();
     assert_eq!(status["events"][0]["instrument"], "private");
     assert_eq!(
         status["events"][0]["decision"],
@@ -350,7 +365,10 @@ fn removed_instrument_fails_delivery_without_rerouting() {
     )
     .unwrap();
     assert!(core.tick(&other).unwrap());
-    assert_eq!(core.status().unwrap()["events"][0]["state"], "failed");
+    assert_eq!(
+        core.status(&printer.registry).unwrap()["events"][0]["state"],
+        "failed"
+    );
     assert!(!dir.path().join("other").exists());
 }
 
@@ -430,9 +448,10 @@ fn device_failures_are_recorded_with_codes_and_not_retried_when_backoff_is_empty
     assert_eq!(registry.describe()[0]["transport"], "usb-lp");
     let mut core = Core::open(&dir.path().join("neith.db")).unwrap();
     core.set_retry_backoff(vec![]);
+    core.set_delivery(&registry, "printer-1", true).unwrap();
     core.inject(&event(), &registry, false).unwrap();
     assert!(core.tick(&registry).unwrap());
-    let row = &core.status().unwrap()["events"][0];
+    let row = &core.status(&registry).unwrap()["events"][0];
     assert_eq!(row["state"], "failed");
     assert_eq!(row["last_error"], "device_missing");
     assert!(!core.tick(&registry).unwrap()); // no automatic retry loop
@@ -442,7 +461,7 @@ fn device_failures_are_recorded_with_codes_and_not_retried_when_backoff_is_empty
     fs::write(&lp, b"").unwrap();
     assert!(core.retry(&event().event_id.to_string()).unwrap());
     assert!(core.tick(&registry).unwrap());
-    let row = &core.status().unwrap()["events"][0];
+    let row = &core.status(&registry).unwrap()["events"][0];
     assert_eq!(row["state"], "delivered");
     let rendered = registry
         .get("printer-1")
@@ -490,8 +509,8 @@ fn device_failures_are_recorded_with_codes_and_not_retried_when_backoff_is_empty
 
 // ---- M1-05: crash-safe dispatch, dead letter, replay, bounded retry ----
 
-fn row(core: &Core, i: usize) -> serde_json::Value {
-    core.status().unwrap()["events"][i].clone()
+fn row(core: &Core, registry: &Registry, i: usize) -> serde_json::Value {
+    core.status(registry).unwrap()["events"][i].clone()
 }
 fn artifacts(output: &Path) -> Vec<String> {
     fs::read_dir(output)
@@ -567,12 +586,12 @@ fn crash_between_claim_and_complete_dead_letters_and_replays_once() {
     drop(claim);
     drop(core);
     let mut core = Core::open(&dir.path().join("neith.db")).unwrap();
-    assert_eq!(row(&core, 0)["state"], "dispatching");
-    assert!(row(&core, 0)["dispatch_started"].is_string());
+    assert_eq!(row(&core, &printer.registry, 0)["state"], "dispatching");
+    assert!(row(&core, &printer.registry, 0)["dispatch_started"].is_string());
     assert!(!core.tick(&printer.registry).unwrap()); // never resent automatically
     assert!(artifacts(&printer.output).is_empty());
     assert_eq!(core.recover().unwrap(), 1);
-    let r = row(&core, 0);
+    let r = row(&core, &printer.registry, 0);
     assert_eq!(r["state"], "dead_letter");
     assert_eq!(r["attempts"], 1);
     assert_eq!(r["last_error"], "in_doubt");
@@ -582,7 +601,7 @@ fn crash_between_claim_and_complete_dead_letters_and_replays_once() {
     let delivery_id = core.replay(&id).unwrap().unwrap();
     assert_ne!(delivery_id, event().event_id);
     assert!(core.tick(&printer.registry).unwrap());
-    let r = row(&core, 0);
+    let r = row(&core, &printer.registry, 0);
     assert_eq!(r["state"], "delivered");
     assert_eq!(r["attempts"], 2);
     let names = artifacts(&printer.output);
@@ -615,7 +634,7 @@ fn complete_after_recovery_is_a_no_op() {
     assert_eq!(other.recover().unwrap(), 1);
     let receipt = printer.deliver(&claim.request, &claim.payload).unwrap();
     core.complete(claim, Ok(receipt)).unwrap();
-    let r = row(&core, 0);
+    let r = row(&core, &printer.registry, 0);
     assert_eq!(r["state"], "dead_letter");
     assert_eq!(r["attempts"], 1);
     assert_eq!(r["last_error"], "in_doubt");
@@ -627,28 +646,30 @@ fn pre_byte_failures_retry_with_bounded_backoff() {
     let registry = usb_missing(dir.path());
     let mut core = Core::open(&dir.path().join("neith.db")).unwrap();
     core.set_retry_backoff(vec![Duration::ZERO, Duration::ZERO]);
+    core.set_delivery(&registry, "printer-1", true).unwrap();
     core.inject(&event(), &registry, false).unwrap();
     for n in 1..=3 {
         assert!(core.tick(&registry).unwrap());
-        let r = row(&core, 0);
+        let r = row(&core, &registry, 0);
         assert_eq!(r["attempts"], n);
         assert_eq!(r["last_error"], "device_missing");
         assert_eq!(r["state"], if n < 3 { "pending" } else { "failed" });
     }
     assert!(!core.tick(&registry).unwrap());
-    assert_eq!(row(&core, 0)["attempts"], 3);
+    assert_eq!(row(&core, &registry, 0)["attempts"], 3);
 
     let dir = TempDir::new().unwrap();
     let registry = usb_missing(dir.path());
     let mut core = Core::open(&dir.path().join("neith.db")).unwrap();
     core.set_retry_backoff(vec![Duration::from_secs(3600)]);
+    core.set_delivery(&registry, "printer-1", true).unwrap();
     core.inject(&event(), &registry, false).unwrap();
     assert!(core.tick(&registry).unwrap());
-    let r = row(&core, 0);
+    let r = row(&core, &registry, 0);
     assert_eq!(r["state"], "pending");
     assert!(r["next_attempt_at"].as_i64().unwrap() > chrono::Utc::now().timestamp() + 3000);
     assert!(!core.tick(&registry).unwrap()); // not due yet
-    assert_eq!(row(&core, 0)["attempts"], 1);
+    assert_eq!(row(&core, &registry, 0)["attempts"], 1);
 }
 
 #[test]
@@ -660,10 +681,11 @@ fn post_byte_failure_is_terminal_even_with_backoff() {
     let registry = tcp_registry(9, dir.path());
     let mut core = Core::open(&dir.path().join("neith.db")).unwrap();
     core.set_retry_backoff(vec![Duration::ZERO, Duration::ZERO]);
+    core.set_delivery(&registry, "printer-1", true).unwrap();
     core.inject(&event(), &registry, false).unwrap();
     let claim = core.claim(&registry).unwrap().unwrap();
     core.complete(claim, Err("write_timeout")).unwrap();
-    let r = row(&core, 0);
+    let r = row(&core, &registry, 0);
     assert_eq!(r["state"], "failed");
     assert_eq!(r["attempts"], 1);
     assert_eq!(r["last_error"], "write_timeout");
@@ -678,9 +700,10 @@ fn preflight_blocks_the_send_until_the_printer_recovers() {
     let registry = tcp_registry(port, dir.path());
     let mut core = Core::open(&dir.path().join("neith.db")).unwrap();
     core.set_retry_backoff(vec![Duration::ZERO]);
+    core.set_delivery(&registry, "printer-1", true).unwrap();
     core.inject(&event(), &registry, false).unwrap();
     assert!(core.tick(&registry).unwrap());
-    let r = row(&core, 0);
+    let r = row(&core, &registry, 0);
     assert_eq!(r["state"], "pending");
     assert_eq!(r["last_error"], "cover_open");
     assert!(r["next_attempt_at"].is_i64());
@@ -688,7 +711,7 @@ fn preflight_blocks_the_send_until_the_printer_recovers() {
     assert!(bodies.recv_timeout(wait).unwrap().is_empty());
     *reply.lock().unwrap() = [0x16, 0x12, 0x12, 0x12];
     assert!(core.tick(&registry).unwrap());
-    let r = row(&core, 0);
+    let r = row(&core, &registry, 0);
     assert_eq!(r["state"], "delivered");
     assert_eq!(r["attempts"], 2);
     let rendered = registry
@@ -774,14 +797,14 @@ fn replay_and_retry_follow_the_state_rules() {
     assert!(core.replay(&id).unwrap().is_none()); // pending
     core.pause(false).unwrap();
     assert!(core.tick(&printer.registry).unwrap());
-    assert_eq!(row(&core, 1)["state"], "delivered");
+    assert_eq!(row(&core, &printer.registry, 1)["state"], "delivered");
     let replayed = core.replay(&id).unwrap().unwrap();
-    assert_eq!(row(&core, 1)["state"], "pending");
+    assert_eq!(row(&core, &printer.registry, 1)["state"], "pending");
     assert!(core.tick(&printer.registry).unwrap());
     let names = artifacts(&printer.output);
     assert_eq!(names.len(), 2);
     assert!(names.iter().any(|n| n.ends_with(&replayed.to_string())));
-    assert_eq!(row(&core, 1)["attempts"], 2);
+    assert_eq!(row(&core, &printer.registry, 1)["attempts"], 2);
     // retry is only for `failed`; an in-doubt job needs an explicit replay.
     assert!(core.replay(&id).unwrap().is_some());
     let claim = core.claim(&printer.registry).unwrap().unwrap();
@@ -789,12 +812,15 @@ fn replay_and_retry_follow_the_state_rules() {
     let mut restarted = Core::open(&dir.path().join("neith.db")).unwrap();
     assert_eq!(restarted.recover().unwrap(), 1);
     assert!(!restarted.retry(&id).unwrap());
-    assert_eq!(row(&restarted, 1)["state"], "dead_letter");
+    assert_eq!(
+        row(&restarted, &printer.registry, 1)["state"],
+        "dead_letter"
+    );
     assert!(restarted.replay("not-an-event").unwrap().is_none());
 }
 
 #[test]
-fn schema_one_database_migrates_to_schema_two() {
+fn schema_one_database_migrates_to_the_current_schema() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("neith.db");
     let output = dir.path().join("output");
@@ -856,7 +882,7 @@ fn schema_one_database_migrates_to_schema_two() {
     }
     let mut core = Core::open(&path).unwrap();
     assert!(core.foreign_keys_enabled().unwrap());
-    let status = core.status().unwrap();
+    let status = core.status(&Registry::simulator(&output)).unwrap();
     assert_eq!(status["memory_records"], 1);
     assert_eq!(status["events"][0]["state"], "delivered");
     assert_eq!(status["events"][0]["attempts"], 1);
@@ -866,7 +892,7 @@ fn schema_one_database_migrates_to_schema_two() {
     next.event_id = uuid::Uuid::new_v4();
     assert!(core.inject(&next, &registry, false).unwrap());
     assert!(core.tick(&registry).unwrap());
-    let status = core.status().unwrap();
+    let status = core.status(&Registry::simulator(&output)).unwrap();
     assert_eq!(status["events"][1]["state"], "delivered");
     assert_eq!(status["memory_records"], 2);
     assert_eq!(artifacts(&output).len(), 1);
@@ -875,7 +901,7 @@ fn schema_one_database_migrates_to_schema_two() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        2
+        3
     );
     let (body, receipt): (String, String) = db
         .query_row(
@@ -891,7 +917,376 @@ fn schema_one_database_migrates_to_schema_two() {
             .unwrap(),
         2
     );
-    // Opening again is a no-op on schema 2.
+    // Opening again is a no-op on the current schema.
     drop(db);
     assert!(Core::open(&path).is_ok());
+}
+
+// ---- M1-06/M1-07: delivery gate, budgets, audit ----
+
+const HEALTHY: [u8; 4] = [0x16, 0x12, 0x12, 0x12];
+
+fn new_event() -> Event {
+    let mut e = event();
+    e.event_id = uuid::Uuid::new_v4();
+    e
+}
+fn limited(dir: &Path, transport: &str, limits: &str) -> Registry {
+    Registry::from_toml(
+        &format!(
+            "[[instrument]]\nid = \"inst\"\nchannel_class = \"print_public\"\n\
+             driver = {{ kind = \"text-preview\" }}\ntransport = {transport}\nlimits = {{ {limits} }}\n"
+        ),
+        &dir.join("output"),
+    )
+    .unwrap()
+}
+fn budget_of(core: &Core, registry: &Registry) -> serde_json::Value {
+    core.status(registry).unwrap()["instruments"][0]["budget"].clone()
+}
+
+#[test]
+fn physical_instrument_stays_silent_until_delivery_is_enabled() {
+    let dir = TempDir::new().unwrap();
+    let (port, bodies) = status_responder(Arc::new(Mutex::new(HEALTHY)));
+    let registry = tcp_registry(port, dir.path());
+    let db = dir.path().join("neith.db");
+    let mut core = Core::open(&db).unwrap();
+    core.inject(&event(), &registry, false).unwrap();
+    assert!(!core.tick(&registry).unwrap());
+    let r = row(&core, &registry, 0);
+    assert_eq!(r["state"], "pending");
+    assert_eq!(r["waiting"], "delivery_disabled");
+    assert_eq!(r["attempts"], 0);
+    let status = core.status(&registry).unwrap();
+    let inst = &status["instruments"][0];
+    assert_eq!(inst["id"], "printer-1");
+    assert_eq!(inst["physical"], true);
+    assert_eq!(inst["delivery_enabled"], false);
+    assert_eq!(inst["budget"]["per_hour"], 10);
+    assert_eq!(inst["budget"]["per_day"], 40);
+    assert_eq!(inst["budget"]["used_hour"], 0);
+    assert!(inst["budget"]["next_slot_at"].is_null());
+    drop(core);
+    let mut core = Core::open(&db).unwrap();
+    assert!(!core.tick(&registry).unwrap());
+    assert!(bodies.recv_timeout(Duration::from_millis(300)).is_err());
+    assert_eq!(row(&core, &registry, 0)["waiting"], "delivery_disabled");
+    assert_eq!(core.delivery(&registry).unwrap()[0]["source"], "default");
+
+    core.set_delivery(&registry, "printer-1", true).unwrap();
+    let gate = &core.delivery(&registry).unwrap()[0];
+    assert_eq!(gate["delivery_enabled"], true);
+    assert_eq!(gate["source"], "setting");
+    assert!(core.tick(&registry).unwrap());
+    let r = row(&core, &registry, 0);
+    assert_eq!(r["state"], "delivered");
+    assert!(r["waiting"].is_null());
+    let rendered = registry
+        .get("printer-1")
+        .unwrap()
+        .render(&request(&event()))
+        .unwrap();
+    assert_eq!(
+        bodies.recv_timeout(Duration::from_secs(5)).unwrap(),
+        rendered.body
+    );
+    assert!(!core.tick(&registry).unwrap());
+    assert!(bodies.recv_timeout(Duration::from_millis(300)).is_err());
+    assert_eq!(budget_of(&core, &registry)["used_hour"], 1);
+    let audit = core.audit(50).unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["action"], "delivery_enabled");
+    assert_eq!(audit[0]["instrument"], "printer-1");
+}
+
+#[test]
+fn pause_overrides_the_gate_and_disable_holds_the_next_claim() {
+    let (_dir, mut core, printer) = setup();
+    let reg = &printer.registry;
+    let gate = &core.delivery(reg).unwrap()[0];
+    assert_eq!(gate["physical"], false);
+    assert_eq!(gate["delivery_enabled"], true); // simulators default to enabled
+    assert!(core.set_delivery(reg, "printer-9", true).is_err());
+    core.set_delivery(reg, "simulated-printer-1", true).unwrap();
+    core.pause(true).unwrap();
+    core.inject(&event(), reg, false).unwrap();
+    assert!(!core.tick(reg).unwrap());
+    assert_eq!(row(&core, reg, 0)["waiting"], "paused");
+    core.pause(false).unwrap();
+    core.set_delivery(reg, "simulated-printer-1", false)
+        .unwrap();
+    assert!(!core.tick(reg).unwrap());
+    assert_eq!(row(&core, reg, 0)["waiting"], "delivery_disabled");
+    assert_eq!(row(&core, reg, 0)["attempts"], 0);
+    assert!(artifacts(&printer.output).is_empty());
+    core.set_delivery(reg, "simulated-printer-1", true).unwrap();
+    // Disabling while a job is dispatching does not abort it.
+    let claim = core.claim(reg).unwrap().unwrap();
+    core.set_delivery(reg, "simulated-printer-1", false)
+        .unwrap();
+    let receipt = printer.deliver(&claim.request, &claim.payload).unwrap();
+    core.complete(claim, Ok(receipt)).unwrap();
+    assert_eq!(row(&core, reg, 0)["state"], "delivered");
+    let actions: Vec<_> = core
+        .audit(50)
+        .unwrap()
+        .iter()
+        .map(|a| a["action"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "delivery_enabled",
+            "pause",
+            "resume",
+            "delivery_disabled",
+            "delivery_enabled",
+            "delivery_disabled"
+        ]
+    );
+    assert_eq!(core.audit(2).unwrap()[1]["action"], "delivery_disabled");
+}
+
+#[test]
+fn hourly_and_daily_budgets_hold_jobs_until_the_window_moves() {
+    let dir = TempDir::new().unwrap();
+    let reg = limited(
+        dir.path(),
+        "{ kind = \"file\" }",
+        "per_hour = 2, per_day = 4",
+    );
+    let output = dir.path().join("output");
+    let mut core = Core::open(&dir.path().join("neith.db")).unwrap();
+    let events: Vec<Event> = (0..3).map(|_| new_event()).collect();
+    for e in &events {
+        core.inject(e, &reg, false).unwrap();
+    }
+    let start = chrono::Utc::now().timestamp();
+    assert!(core.tick(&reg).unwrap());
+    assert!(core.tick(&reg).unwrap());
+    assert!(!core.tick(&reg).unwrap());
+    let r = row(&core, &reg, 2);
+    assert_eq!(r["state"], "pending");
+    assert_eq!(r["waiting"], "budget_hour");
+    assert_eq!(r["attempts"], 0);
+    let b = budget_of(&core, &reg);
+    assert_eq!(b["used_hour"], 2);
+    assert_eq!(b["used_day"], 2);
+    let slot = b["next_slot_at"].as_i64().unwrap();
+    assert!((start + 3599..=start + 3602).contains(&slot), "{slot}");
+    // A replay obeys the same budget.
+    core.replay(&events[0].event_id.to_string())
+        .unwrap()
+        .unwrap();
+    assert!(!core.tick(&reg).unwrap());
+    assert_eq!(row(&core, &reg, 0)["waiting"], "budget_hour");
+    assert_eq!(artifacts(&output).len(), 2);
+
+    core.set_clock_offset(chrono::TimeDelta::seconds(3_601));
+    assert!(core.tick(&reg).unwrap());
+    assert!(core.tick(&reg).unwrap());
+    assert!(!core.tick(&reg).unwrap());
+    assert_eq!(row(&core, &reg, 0)["state"], "delivered");
+    assert_eq!(row(&core, &reg, 2)["state"], "delivered");
+    assert_eq!(artifacts(&output).len(), 4);
+
+    let late = new_event();
+    core.inject(&late, &reg, false).unwrap();
+    assert!(!core.tick(&reg).unwrap());
+    assert_eq!(row(&core, &reg, 3)["waiting"], "budget_day");
+    let b = budget_of(&core, &reg);
+    assert_eq!(b["used_day"], 4);
+    let slot = b["next_slot_at"].as_i64().unwrap();
+    assert!((start + 86_399..=start + 86_402).contains(&slot), "{slot}");
+    core.set_clock_offset(chrono::TimeDelta::seconds(86_405));
+    assert!(core.tick(&reg).unwrap());
+    assert_eq!(row(&core, &reg, 3)["state"], "delivered");
+    assert_eq!(budget_of(&core, &reg)["used_day"], 3);
+    assert_eq!(artifacts(&output).len(), 5);
+}
+
+#[test]
+fn only_attempts_that_may_have_printed_consume_budget() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("neith.db");
+    let reg = limited(
+        dir.path(),
+        &format!(
+            "{{ kind = \"usb-lp\", path = \"{}\" }}",
+            dir.path().join("lp-missing").display()
+        ),
+        "per_hour = 2, per_day = 10",
+    );
+    let mut core = Core::open(&db).unwrap();
+    core.set_retry_backoff(vec![]);
+    core.set_delivery(&reg, "inst", true).unwrap();
+    let e: Vec<Event> = (0..4).map(|_| new_event()).collect();
+    // Pre-byte failures (`device_missing`) are free, however often they happen.
+    core.inject(&e[0], &reg, false).unwrap();
+    assert!(core.tick(&reg).unwrap());
+    assert!(core.retry(&e[0].event_id.to_string()).unwrap());
+    assert!(core.tick(&reg).unwrap());
+    assert_eq!(row(&core, &reg, 0)["attempts"], 2);
+    assert_eq!(row(&core, &reg, 0)["last_error"], "device_missing");
+    assert_eq!(budget_of(&core, &reg)["used_hour"], 0);
+    // A post-byte failure counts.
+    core.inject(&e[1], &reg, false).unwrap();
+    let claim = core.claim(&reg).unwrap().unwrap();
+    core.complete(claim, Err("write_timeout")).unwrap();
+    assert_eq!(budget_of(&core, &reg)["used_hour"], 1);
+    // An in-doubt dead letter counts.
+    core.inject(&e[2], &reg, false).unwrap();
+    drop(core.claim(&reg).unwrap().unwrap());
+    drop(core);
+    let mut core = Core::open(&db).unwrap();
+    assert_eq!(core.recover().unwrap(), 1);
+    let b = budget_of(&core, &reg);
+    assert_eq!(b["used_hour"], 2);
+    assert!(b["next_slot_at"].is_i64());
+    core.inject(&e[3], &reg, false).unwrap();
+    assert!(!core.tick(&reg).unwrap());
+    let r = row(&core, &reg, 3);
+    assert_eq!(r["waiting"], "budget_hour");
+    assert_eq!(r["attempts"], 0);
+}
+
+#[test]
+fn schema_two_database_migrates_to_three_and_four_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("neith.db");
+    let output = dir.path().join("output");
+    let e = event();
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        db.execute_batch(include_str!("../migrations/001_initial.sql"))
+            .unwrap();
+        db.execute_batch(include_str!("../migrations/002_dispatch.sql"))
+            .unwrap();
+        db.execute(
+            "INSERT INTO events(event_id,body,state,decision,instrument,request) VALUES (?1,?2,'failed','eligible_public_observation','simulated-printer-1',?3)",
+            rusqlite::params![
+                e.event_id.to_string(),
+                serde_json::to_string(&e).unwrap(),
+                serde_json::to_string(&request(&e)).unwrap()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO memory VALUES (?1,'{}')",
+            [e.event_id.to_string()],
+        )
+        .unwrap();
+    }
+    let mut core = Core::open(&path).unwrap();
+    let registry = Registry::simulator(&output);
+    assert_eq!(row(&core, &registry, 0)["state"], "failed");
+    assert_eq!(core.status(&registry).unwrap()["memory_records"], 1);
+    assert!(core.audit(50).unwrap().is_empty());
+    assert!(core.retry(&e.event_id.to_string()).unwrap());
+    assert!(core.tick(&registry).unwrap());
+    assert_eq!(row(&core, &registry, 0)["state"], "delivered");
+    drop(core);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    db.execute_batch("PRAGMA user_version=4;").unwrap();
+    assert!(Core::open(&path).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        4
+    );
+}
+
+#[test]
+fn duplicates_and_operator_actions_are_audited_without_content() {
+    let (dir, mut core, printer) = setup();
+    let reg = &printer.registry;
+    let mut e = event();
+    e.payload.message = "AUDIT-SENTINEL-MESSAGE".into();
+    let id = e.event_id.to_string();
+    assert!(core.inject(&e, reg, false).unwrap());
+    assert!(!core.inject(&e, reg, false).unwrap());
+    assert!(!core.inject(&e, reg, false).unwrap());
+    let mut conflict = e.clone();
+    conflict.payload.message = "different".into();
+    assert!(core.inject(&conflict, reg, false).is_err());
+    let dups = core
+        .audit(50)
+        .unwrap()
+        .into_iter()
+        .filter(|a| a["action"] == "suppressed_duplicate" && a["event_id"] == id.as_str())
+        .count();
+    assert_eq!(dups, 2);
+    assert_eq!(core.audit(50).unwrap().len(), 2);
+    assert!(core.tick(reg).unwrap());
+    let delivery_id = core.replay(&id).unwrap().unwrap();
+    drop(core.claim(reg).unwrap().unwrap());
+    drop(core);
+    let mut core = Core::open(&dir.path().join("neith.db")).unwrap();
+    assert_eq!(core.recover().unwrap(), 1);
+    let audit = core.audit(50).unwrap();
+    let replay = audit.iter().find(|a| a["action"] == "replay").unwrap();
+    assert_eq!(replay["detail"], delivery_id.to_string());
+    assert_eq!(replay["instrument"], "simulated-printer-1");
+    let dead = audit.iter().find(|a| a["action"] == "dead_letter").unwrap();
+    assert_eq!(dead["event_id"], id.as_str());
+    assert_eq!(dead["detail"], "in_doubt");
+    assert!(!serde_json::to_string(&audit).unwrap().contains("SENTINEL"));
+    drop(core);
+    let db = rusqlite::Connection::open(dir.path().join("neith.db")).unwrap();
+    let leaked: i64 = db
+        .query_row(
+            "SELECT count(*) FROM audit WHERE coalesce(detail,'')||action||coalesce(event_id,'')||coalesce(instrument,'') LIKE '%SENTINEL%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(leaked, 0);
+}
+
+#[test]
+fn limits_config_is_validated_and_described() {
+    let dir = TempDir::new().unwrap();
+    let file = "{ kind = \"file\" }";
+    let usb = "{ kind = \"usb-lp\", path = \"/dev/null-lp\" }";
+    let parse = |transport: &str, limits: Option<&str>| {
+        Registry::from_toml(
+            &format!(
+                "[[instrument]]\nid = \"a\"\nchannel_class = \"print_public\"\n\
+                 driver = {{ kind = \"text-preview\" }}\ntransport = {transport}\n{}",
+                limits
+                    .map(|l| format!("limits = {{ {l} }}\n"))
+                    .unwrap_or_default()
+            ),
+            dir.path(),
+        )
+    };
+    let described = |r: Registry| r.describe()[0].clone();
+    let sim = described(parse(file, None).unwrap());
+    assert_eq!(sim["physical"], false);
+    assert!(sim["limits"].is_null());
+    let phys = described(parse(usb, None).unwrap());
+    assert_eq!(phys["physical"], true);
+    assert_eq!(phys["limits"]["per_hour"], 10);
+    assert_eq!(phys["limits"]["per_day"], 40);
+    let custom = described(parse(usb, Some("per_hour = 3, per_day = 5")).unwrap());
+    assert_eq!(custom["limits"]["per_hour"], 3);
+    assert_eq!(custom["limits"]["per_day"], 5);
+    assert!(parse(file, Some("per_hour = 1000, per_day = 1000")).is_ok());
+    for bad in [
+        "per_hour = 0, per_day = 5",
+        "per_hour = 5, per_day = 1001",
+        "per_hour = 6, per_day = 5",
+        "per_hour = -1, per_day = 5",
+        "per_hour = 5",
+        "per_hour = 1, per_day = 5, per_minute = 1",
+    ] {
+        assert!(parse(file, Some(bad)).is_err(), "{bad}");
+    }
 }

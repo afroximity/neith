@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated M0/M1-05 acceptance, repeated twice. Keeps evidence under var/acceptance-* ."""
+"""Isolated M0/M1-05/M1-06 acceptance, repeated twice. Keeps evidence under var/acceptance-* ."""
 import json
 import os
 from pathlib import Path
@@ -9,6 +9,8 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
+# Override when several checkouts run acceptance at once, so each tests its own build.
+IMAGE = os.environ.get('NEITH_ACCEPTANCE_IMAGE', 'neith-m0-acceptance')
 
 def run(args, **kwargs):
     kwargs.setdefault('timeout', 180)
@@ -21,7 +23,7 @@ def scenario(number):
     output.mkdir(mode=0o700)
     config = root / 'compose.json'
     config.write_text(json.dumps({'services': {'neith': {
-        'image': 'neith-m0-acceptance',
+        'image': IMAGE,
         'user': f'{os.getuid()}:{os.getgid()}',
         'environment': {'NEITH_DB': '/state/neith.db', 'NEITH_OUTPUT': '/output', 'NEITH_PROVIDER': 'disabled'},
         'volumes': [f'{state}:/state', f'{output}:/output'],
@@ -39,6 +41,10 @@ def scenario(number):
         if result.stdout.strip():
             evidence.append(result.stdout.strip())
             return json.loads(result.stdout)
+    def ctl_lines(*args):
+        result = dc('exec', '-T', 'neith', 'machinectl', *args, capture_output=True)
+        evidence.append(result.stdout.strip())
+        return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
     def inject(event):
         return ctl('inject', '-', data=json.dumps(event))
     def wait_state(event_id, expected):
@@ -104,7 +110,7 @@ def scenario(number):
         db.close()
         dc('up', '-d', '--wait', capture_output=True)
         started = dc('logs', '--no-color', capture_output=True).stdout
-        assert '"schema_version":2' in started and '"dead_letter":1' in started
+        assert '"schema_version":3' in started and '"dead_letter":1' in started
         row = wait_state(in_doubt['event_id'], 'dead_letter')
         assert row['attempts'] == 2 and row['last_error'] == 'in_doubt'
         time.sleep(1)
@@ -129,7 +135,49 @@ def scenario(number):
         assert wait_state(after_inspection['event_id'], 'delivered')['attempts'] == 1
         ctl('health')
         assert len(list(output.glob('*/print.txt'))) == 5
-        print(f'Acceptance pass {number}: PASS (kill/recreate, queue, memory, pause, print, suppression, failure, retry, dedupe, dead letter, replay)')
+        # M1-06: a disabled instrument holds jobs as pending, across a restart.
+        sim = ctl('status')['instruments'][0]
+        assert sim['id'] == 'simulated-printer-1' and sim['physical'] is False and sim['delivery_enabled'] is True
+        assert sim['budget']['per_hour'] is None and sim['budget']['next_slot_at'] is None
+        assert ctl('delivery', 'disable', 'simulated-printer-1') == {
+            'action': 'delivery_disable', 'instrument': 'simulated-printer-1', 'delivery_enabled': False}
+        gated = dict(event, event_id=str(uuid.uuid4()))
+        before = set(output.iterdir())
+        assert inject(gated)['result'] == 'recorded'
+        time.sleep(1)
+        row = wait_state(gated['event_id'], 'pending')
+        assert row['waiting'] == 'delivery_disabled' and row['attempts'] == 0
+        assert set(output.iterdir()) == before
+        dc('down', capture_output=True)
+        dc('up', '-d', '--wait', capture_output=True)
+        time.sleep(1)
+        row = wait_state(gated['event_id'], 'pending')
+        assert row['waiting'] == 'delivery_disabled' and row['attempts'] == 0
+        assert set(output.iterdir()) == before
+        gate = ctl('delivery')['instruments'][0]
+        assert gate['delivery_enabled'] is False and gate['source'] == 'setting'
+        assert ctl('delivery', 'enable', 'simulated-printer-1')['delivery_enabled'] is True
+        assert wait_state(gated['event_id'], 'delivered')['attempts'] == 1
+        time.sleep(1)
+        assert len(set(output.iterdir()) - before) == 1
+        # Audit: a re-injected event leaves one `suppressed_duplicate` row, no content.
+        assert inject(event)['result'] == 'deduplicated'
+        audit = ctl_lines('audit')
+        dups = [a for a in audit if a['action'] == 'suppressed_duplicate' and a['event_id'] == event['event_id']]
+        assert len(dups) == 3
+        assert [a['action'] for a in audit if a['action'].startswith('delivery_')] == ['delivery_disabled', 'delivery_enabled']
+        assert 'PRIVATE_SENTINEL' not in json.dumps(audit)
+        assert len(ctl_lines('audit', '2')) == 2
+        with sqlite3.connect(state / 'neith.db') as db:
+            assert db.execute('select count(*) from events').fetchone()[0] == 6
+            assert db.execute('select count(*) from attempts').fetchone()[0] == 8
+            assert db.execute('select count(*) from memory').fetchone()[0] == 6
+            assert db.execute('select count(*) from audit').fetchone()[0] == 10
+            assert db.execute('pragma user_version').fetchone()[0] == 3
+        db.close()
+        assert len(list(output.glob('*/print.txt'))) == 6
+        assert 'PRIVATE_SENTINEL' not in dc('logs', '--no-color', capture_output=True).stdout
+        print(f'Acceptance pass {number}: PASS (kill/recreate, queue, memory, pause, print, suppression, failure, retry, dedupe, dead letter, replay, delivery gate, audit)')
     finally:
         output.chmod(0o700)
         (root / 'transcript.json').write_text(json.dumps(evidence, indent=2))
@@ -139,6 +187,6 @@ def scenario(number):
 if __name__ == '__main__':
     if os.getuid() == 0:
         raise SystemExit('Run as a non-root user so the permission-failure drill is meaningful.')
-    run(['docker', 'build', '-t', 'neith-m0-acceptance', '.'], timeout=600)
+    run(['docker', 'build', '-t', IMAGE, '.'], timeout=600)
     scenario(1)
     scenario(2)

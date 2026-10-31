@@ -52,9 +52,18 @@ The operator drills for pause, paper out, cover open, cable/power pull and a cra
 
 LAN instruments (network printers, the telephone adapter) live on an isolated host Ethernet network, `10.10.10.0/24`, served by `deploy/network/`; see [device network](docs/neith-device-network.md).
 
-Receipts for devices say `submitted`: the printer accepted the bytes; paper output is not confirmed. Before sending, `tcp-raw` asks the printer for its status (`DLE EOT`) and `usb-lp` reads `LPGETSTATUS`; both refuse to send when the printer is offline, the cover is open, the paper is out or it reports an error. Failures are recorded with a code (`device_missing`, `cover_open`, `paper_out`, `connection_refused`, `write_timeout`, ...) in `machinectl status`. Failures known to happen before any byte reaches the device are retried automatically twice (after 15 s and 60 s); all others are terminal. A job interrupted mid-send by a crash becomes a `dead_letter` at the next start and is never resent automatically ([ADR 004](docs/decisions/004-crash-safe-dispatch.md)). M1 does not yet have per-instrument enable or output budgets: do not leave a physical printer configured unattended.
+Receipts for devices say `submitted`: the printer accepted the bytes; paper output is not confirmed. Before sending, `tcp-raw` asks the printer for its status (`DLE EOT`) and `usb-lp` reads `LPGETSTATUS`; both refuse to send when the printer is offline, the cover is open, the paper is out or it reports an error. Failures are recorded with a code (`device_missing`, `cover_open`, `paper_out`, `connection_refused`, `write_timeout`, ...) in `machinectl status`. Failures known to happen before any byte reaches the device are retried automatically twice (after 15 s and 60 s); all others are terminal. A job interrupted mid-send by a crash becomes a `dead_letter` at the next start and is never resent automatically ([ADR 004](docs/decisions/004-crash-safe-dispatch.md)).
 
-Before the first start of a build with schema 2 (M1-05), keep a copy of the old database: `cp var/state/neith.db var/state/neith.db.schema1`. Older binaries refuse a schema-2 database; rollback is stop, restore the copy, start the old image.
+Physical instruments (every transport except `file`) start **disabled**: jobs for them wait as `pending` until the owner enables delivery. The setting is stored in the database and survives restarts. Each physical instrument also has a rolling output budget, by default 10 per hour and 40 per day (`limits = { per_hour = N, per_day = N }` in the config); a job over budget waits as `pending` until a slot frees. Attempts that may have printed count (delivered, dead letter, post-byte failures); pre-byte failures do not. `machinectl status` shows each instrument's gate and budget and, per pending job, why it waits (`paused`, `delivery_disabled`, `budget_hour`, `budget_day`, `retry_backoff`). Operator actions and duplicate injections are written to an audit log without message content ([ADR 005](docs/decisions/005-delivery-gate-and-budgets.md)).
+
+```sh
+docker compose exec -T neith machinectl delivery                     # gate of every instrument
+docker compose exec -T neith machinectl delivery enable printer-1
+docker compose exec -T neith machinectl delivery disable printer-1   # holds the next job; an in-flight send completes
+docker compose exec -T neith machinectl audit 20                     # last 20 audit rows, oldest first (default 50)
+```
+
+Before the first start of a build with schema 3 (M1-06/M1-07), keep a copy of the old database: `cp var/state/neith.db var/state/neith.db.schema2` (for schema 2, M1-05: `neith.db.schema1`). Schema 3 only adds tables, but older binaries refuse it; rollback is stop, restore the copy, start the old image.
 
 ## Demo and scenarios
 
