@@ -1,0 +1,24 @@
+# Neith media service (ADR 018). Run from the repo root:
+#   docker compose --env-file .env -f deploy/media/compose.yaml up -d --build
+# Serves var/run/media.sock (mode 0600, NEITH_UID). var/media is mounted read-write here
+# (music/ is the owner's library and only read; clips/ and cache/ are the service's) and
+# read-only into telephony. No ports are published; outbound network is used only by the
+# opt-in yt-dlp source (NEITH_MEDIA_SOURCES=local,yt-dlp).
+name: neith-media
+services:
+  media:
+    build: .
+    image: neith-media:latest
+    restart: unless-stopped
+    environment:
+      NEITH_UID: "${NEITH_UID:?set in .env}"
+      NEITH_GID: "${NEITH_GID:?set in .env}"
+      NEITH_MEDIA_SOURCES: "${NEITH_MEDIA_SOURCES:-local}"
+      NEITH_MEDIA_TARGET_LUFS: "${NEITH_MEDIA_TARGET_LUFS:--20}"
+      NEITH_MEDIA_CACHE_MB: "${NEITH_MEDIA_CACHE_MB:-1024}"
+      NEITH_MEDIA_KEEP_S: "${NEITH_MEDIA_KEEP_S:-600}"
+      NEITH_MEDIA_YTDLP_ARGS: "${NEITH_MEDIA_YTDLP_ARGS:-}"
+    volumes:
+      - ../../var/run:/run/neith
+      - ../../var/media:/media
+    stop_grace_period: 5s

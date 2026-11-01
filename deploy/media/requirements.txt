@@ -1,0 +1,7 @@
+# yt-dlp (opt-in source, ADR 018) and its YouTube challenge solver scripts, pinned by SHA-256.
+# Both are pure-Python wheels without dependencies. Bump together with a live smoke test
+# (README "Updating yt-dlp"): the site changes often and old releases stop working.
+yt-dlp==2026.10.26 \
+    --hash=sha256:a05c5b5d8562f7e8a62f5334348b406af4930d56d3a65f8021d14af0e22339ae
+yt-dlp-ejs==0.8.0 \
+    --hash=sha256:79300e5fca7f937a1eeede11f0456862c1b41107ce1d726871e0207424f4bdb4
