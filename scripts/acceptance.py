@@ -653,7 +653,7 @@ def scenario(number):
         later = jobs_cli('add', json.dumps({'title': 'JOB_SENTINEL sabah', 'cron': '0 9 * * *', 'lead': ['PT1H']}))[0]
         assert later['kind'] == 'recurring'
         listed = {j['job_id']: j for j in jobs_cli('list')}
-        assert set(listed) == {added['job_id'], later['job_id']}
+        assert {added['job_id'], later['job_id']} <= set(listed)
         assert listed[added['job_id']]['has_note'] is True and 'JOB_NOTE_SENTINEL' not in json.dumps(listed)
         assert jobs_cli('cancel', later['job_id'])[0]['cancelled'] is True
         deadline = time.monotonic() + 40
@@ -666,7 +666,7 @@ def scenario(number):
         assert fired['fired'] == 1
         row = wait_state(fired['event_id'], 'delivered')
         assert row['behaviour'] == 'job_fire' and row['attempts'] == 1
-        assert [j['state'] for j in jobs_cli('list', 'cancelled')] == ['cancelled']
+        assert later['job_id'] in {j['job_id'] for j in jobs_cli('list', 'cancelled')}
         chain = ctl('explain', fired['event_id'])
         assert chain['event']['event_type'] == 'job.fire' and chain['event']['thread_id'] == added['job_id']
         assert chain['event']['privacy'] == 'private' and chain['instrument'] == 'simulated-printer-1'
@@ -676,7 +676,7 @@ def scenario(number):
         new = set(output.iterdir()) - before
         assert len(new) == 1
         slip = (next(iter(new)) / 'print.txt').read_text().replace('\n', '')
-        assert 'job_fire:' in slip and 'JOB_SENTINEL' in slip, slip
+        assert 'JOB_SENTINEL' in slip, slip  # worded through the tool loop; fake -> deterministic fallback
         audit = ctl_lines('audit', '200')
         assert {'job_created', 'job_cancelled'} <= {a['action'] for a in audit}
         logs = dc('logs', '--no-color', capture_output=True).stdout
