@@ -132,3 +132,9 @@ Owner asked for a large batch with subagents. Specs written first (`docs/tasks/m
 - Owner's phone question (key 9) got the fallback reply: the live connector rejected the loop schema (`input_schema does not support oneOf, allOf, or anyOf at the top level`).
 - `core/src/tools/mod.rs`: `loop_schema` is a flat object (`action`, `tool`, `args`, `why` + final fields); `branch_ok` validates the chosen branch in Core. Tests and ADR 015 updated; `make check` passed; core rebuilt.
 - Live: dashboard question about the week's Beşiktaş match → 4 tool calls (search/fetch ×2), composed ok, printed. Loop hit `max_rounds` 4.
+
+## 2026-11-02 — Persona scaffold
+
+- Owner asked to start the persona work: understand the project, build a philosophy against default assistant warmth (divergent, in the spirit of neuronpersonas.com), and provide a small authoring kickstart.
+- Added `docs/persona/scaffold.md` (Turkish, owner's workbook): technical ground (16 KiB system prompt, high input / low output, registers, fallback texts), a structural diagnosis of assistant warmth and its replacements, the "sentience is rhythm" philosophy mapped onto policy/dice/echo/proactive, three takeaways from neuronpersonas (the "who are you?" test, weirdness × coherence dial, persona solving), a ten-section fill-in skeleton, three candidate directions with sample slips (night operator, weaver, distant observer) and a recommendation (A with B as undertow), a day-in-the-life, and the plan to distil into `patterns/persona/neith.md`.
+- Follow-ups noted, not done: fallback texts in `behaviour.rs` still greet ("Günaydın", "Su iç"); the `claude-code` gateway appends the persona to the CLI's own system prompt (`--append-system-prompt`), worth testing `--system-prompt` once the persona settles.
