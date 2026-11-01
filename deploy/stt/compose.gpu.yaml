@@ -1,0 +1,17 @@
+# GPU overlay for deploy/stt/compose.yaml (ADR 012). Requires the NVIDIA driver and the NVIDIA
+# container toolkit on the host (`docker info` lists an `nvidia` runtime). Builds the image with
+# the CUDA cuBLAS libraries and passes all GPUs through; NEITH_STT_DEVICE=auto still falls back
+# to the CPU if CUDA cannot be initialised.
+services:
+  stt:
+    build:
+      args:
+        STT_CUDA: "1"
+    image: neith-stt:cuda
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
