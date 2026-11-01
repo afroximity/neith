@@ -68,6 +68,9 @@ daily_summary_at = "08:30"
 # One notice when the same observation was suppressed as a repeat 3 times in
 # 7 days; then a 7-day cooldown for that observation.
 pattern_notice = true
+# Weather is a tool the model asks for (ADR 015), not a fact of every prompt.
+# true adds the cached reading (and a weather line) to the daily summary.
+summary_weather = false
 
 [telephony]
 # Inbound phone messages (ADR 014): poll the telephony service's inbox for
@@ -113,3 +116,33 @@ tomorrow_latest = "21:00"
 when_relevant_days = [1, 4]
 # Longest reply in characters, 20..1000.
 max_chars = 280
+
+[tools]
+# The tool loop (ADR 015): before answering, the model may ask for tools
+# through structured output, so it works the same with every connector. Each
+# call is an audit row `tool_call` (tool, round, args hash, outcome, duration);
+# arguments and results never reach logs, audit or explain.
+enabled = true
+# Tool rounds per answer, 0..8; then one final answer without tools.
+max_rounds = 4
+# Largest tool result handed back to the model, 512..16384 bytes (cut beyond).
+max_result_bytes = 4096
+# Wall time of one loop, 10..600 seconds.
+wall_s = 180
+# Offered tools. memory_search, remember and the job tools are offered only
+# when replying to the owner; play_clip only when a call could carry it.
+offer = ["web_search", "fetch_page", "weather", "memory_search", "remember", "create_reminder", "create_job", "list_jobs", "cancel_job", "play_clip"]
+# Behaviours worded through the loop in the compose step (structured output);
+# phone dispositions always use it.
+compose_behaviours = ["owner_reply", "job_fire", "proactive_alert"]
+# Search and fetch service (deploy/search, SearXNG or any search API).
+search_socket = "/run/neith/search.sock"
+search_lang = "tr"
+# Deadline of one search or fetch, 1..120 seconds.
+search_timeout_s = 20
+# Media clip service (deploy/media): local files or yt-dlp (owner opt-in).
+media_socket = "/run/neith/media.sock"
+# Deadline of one clip, 1..300 seconds (a first download can be slow).
+media_timeout_s = 120
+# "local", "yt-dlp" or "any" (local first).
+media_source = "any"

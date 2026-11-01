@@ -176,6 +176,48 @@ class FakeTelephony:
         self.sock.close()
         self.path.unlink(missing_ok=True)
 
+class FakeService:
+    """Host-side stand-in for the search (interface 3) or media (interface 4)
+    service: one NDJSON request per connection, answered by `handler`."""
+    def __init__(self, directory, name, handler):
+        self.requests = []
+        self.handler = handler
+        self.path = directory / name
+        self.sock = bind_unix(directory, name)
+        threading.Thread(target=self.serve, daemon=True).start()
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                try:
+                    request = json.loads(read_line(conn))
+                except ValueError:
+                    continue
+                self.requests.append(request)
+                conn.sendall((json.dumps(self.handler(request)) + '\n').encode())
+    def close(self):
+        self.sock.close()
+        self.path.unlink(missing_ok=True)
+
+def fake_search(request):
+    if request.get('op') == 'search':
+        return {'ok': True, 'backend': 'fake', 'results': [
+            {'title': f'TOOL_RESULT {i}', 'url': f'https://example.org/{i}', 'snippet': 'yağmur', 'engine': 'fake'}
+            for i in range(8)]}
+    if request.get('op') == 'fetch':
+        return {'ok': True, 'url': request.get('url'), 'title': 'Sayfa', 'text': 'metin ' * 2000,
+                'fetched_at': '2026-11-01T12:00:00Z'}
+    return {'ok': True}
+
+def fake_media(request):
+    if request.get('op') == 'clip':
+        return {'ok': True, 'clip_id': 'acc-clip-1', 'path': 'acc/acc-clip-1.wav', 'title': 'Kuzu Kuzu',
+                'artist': 'Tarkan', 'source': 'local', 'duration_ms': 30000, 'start_ms': 40000}
+    return {'ok': True}
+
 ROOT = Path(__file__).resolve().parents[1]
 # Override when several checkouts run acceptance at once, so each tests its own build.
 IMAGE = os.environ.get('NEITH_ACCEPTANCE_IMAGE', 'neith-m0-acceptance')
@@ -368,7 +410,10 @@ def scenario(number):
         new = set(output.iterdir()) - before
         assert len(new) == 1
         slip = (next(iter(new)) / 'print.txt').read_text().replace('\n', '')
-        assert 'Mesajın: REPLY_PROBE merhaba' in slip and 'owner_reply:' in slip, slip
+        # ADR 015: owner replies go through the tool loop (structured output);
+        # the fake connector's example answer has empty text, so the
+        # deterministic reply prints.
+        assert 'Mesajın: REPLY_PROBE merhaba' in slip and 'Mesajını aldım' in slip, slip
         usage = ctl_lines('provider', 'usage')
         assert [u['calls'] for u in usage if u['action'] == 'provider_usage'] == [1]
         assert usage[0]['connector'] == 'fake' and usage[0]['outcomes'] == {'ok': 1}
@@ -550,6 +595,48 @@ def scenario(number):
             assert 'PHONE_SENTINEL' in db.execute("select transcript from recordings where id='acc-rec-0'").fetchone()[0]
         db.close()
         assert 'PHONE_SENTINEL' not in json.dumps(evidence) + logs + ''.join(slips)
+        # Capabilities batch 1, agent K (ADR 015): the model's tools against
+        # fake search and media services on the host sockets; the phone
+        # disposition above already ran through the tool loop (fake connector:
+        # final at once). Every call is a `tool_call` audit row without text.
+        search = FakeService(run_dir, 'search.sock', fake_search)
+        media = FakeService(run_dir, 'media.sock', fake_media)
+        try:
+            disposition = [a for a in ctl('explain', replied)['audit'] if a['action'] == 'disposition'][0]
+            assert json.loads(disposition['detail'])['model']['tools']['rounds'] == 0
+            tools = ctl('tools')
+            assert tools['enabled'] is True and tools['max_rounds'] == 4 and len(tools['owner']) == 10
+            assert 'memory_search' not in tools['behaviour']
+            found = ctl('tools', 'call', 'web_search', json.dumps({'q': 'TOOL_SENTINEL hava', 'n': 3}))
+            assert found['outcome'] == 'ok' and len(found['result']['results']) == 3, found
+            assert search.requests[0] == {'op': 'search', 'q': 'TOOL_SENTINEL hava', 'n': 3, 'lang': 'tr'}
+            page = ctl('tools', 'call', 'fetch_page', json.dumps({'url': 'https://example.org/a'}))
+            assert page['outcome'] == 'ok' and len(page['result']['text']) <= 3500
+            assert ctl('tools', 'call', 'fetch_page', json.dumps({'url': 'file:///etc/passwd'}))['outcome'] == 'invalid_url'
+            clip = ctl('tools', 'call', 'play_clip', json.dumps({'query': 'TOOL_SENTINEL kuzu'}))
+            assert clip['outcome'] == 'ok' and clip['result']['clip_id'] == 'acc-clip-1'
+            assert media.requests[0]['op'] == 'clip' and media.requests[0]['start'] == 'auto'
+            at = time.strftime('%Y-%m-%dT%H:%M', time.gmtime(time.time() + 86400))
+            reminder = ctl('tools', 'call', 'create_reminder', json.dumps({'title': 'TOOL_SENTINEL dişçi', 'at': at}))
+            assert reminder['outcome'] == 'ok', reminder
+            listed = ctl('tools', 'call', 'list_jobs', '{}')['result']['jobs']
+            assert [j['id'] for j in listed] == [reminder['result']['job_id']]
+            assert ctl('tools', 'call', 'cancel_job', json.dumps({'id': listed[0]['id']}))['result']['cancelled'] is True
+            assert ctl('tools', 'call', 'remember', json.dumps({'fact': 'TOOL_SENTINEL kırmızı şemsiye'}))['outcome'] == 'ok'
+            recalled = ctl('tools', 'call', 'memory_search', json.dumps({'query': 'şemsiye', 'kind': 'facts'}))
+            assert len(recalled['result']['memories']) == 1
+            assert ctl('tools', 'call', 'weather', json.dumps({'when': 'now'}))['outcome'] == 'weather_unavailable'
+            search.close()
+            assert ctl('tools', 'call', 'web_search', json.dumps({'q': 'x'}))['outcome'] == 'search_unavailable'
+            audit_rows = [a for a in ctl_lines('audit', '100') if a['action'] == 'tool_call']
+            assert len(audit_rows) == 11 and all(json.loads(a['detail'])['args_sha256'] for a in audit_rows)
+            logs = dc('logs', '--no-color', capture_output=True).stdout
+            private = json.dumps(audit_rows) + json.dumps(ctl('status')) + json.dumps(ctl_lines('memory', '100')) + logs
+            assert 'TOOL_SENTINEL' not in private and 'TOOL_RESULT' not in private
+        finally:
+            search.close()
+            media.close()
+        print(f'Acceptance pass {number}: tools PASS (tool loop on the phone disposition, tools list, web_search/fetch_page via fake search socket, SSRF scheme guard, play_clip via fake media socket, reminder create/list/cancel, remember/memory_search, weather tool, dead service code, tool_call audit without text)')
         print(f'Acceptance pass {number}: PASS (kill/recreate, queue, memory, pause, print, suppression, failure, retry, dedupe, dead letter, replay, delivery gate, audit, schema 6, owner reply via fake provider, provider usage, episodes, quiet hours, urgent, novelty, communication budget, deferral, explain, simulated week: 4 exit criteria, call probe, quiet-hours call, answered call, unanswered call -> retry -> voicemail event, phone inbox -> STT -> disposition -> reply slip, key 0 remembers, recordings delete)')
     finally:
         output.chmod(0o700)

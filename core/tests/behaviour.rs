@@ -182,10 +182,11 @@ fn daily_summary_fires_once_at_0830_also_across_restart_and_catches_up_once() {
     assert_eq!(env.row(&id)["state"], "delivered");
     let slips = env.slips();
     assert_eq!(slips.len(), 2);
+    // Weather is a tool now, not a summary fact (`summary_weather` is off).
     assert!(slips.iter().any(|s| s.contains("daily_summary:")
         && s.contains("date=2026-11-02")
         && s.contains("weekday=Pazartesi")
-        && s.contains("weather=null")));
+        && !s.contains("weather")));
     let chain = env.explain(&id);
     assert_eq!(chain["behaviour"], "daily_summary");
     assert_eq!(
@@ -267,7 +268,8 @@ fn owner_message_at_night_is_composed_after_quiet_hours_and_delivered_once() {
     let row = env.inject(&msg);
     assert_eq!(row["decision"], "deferred_quiet_hours");
     assert_eq!(row["waiting"], "quiet_hours");
-    let fake = Fake::new();
+    // The owner reply goes through the tool loop: structured `{"text": …}`.
+    let fake = Fake::with_json(serde_json::json!({"action": "final", "text": "Saat sekiz."}));
     assert!(env.core.compose(&env.registry, &fake).unwrap().is_none());
     env.at(local(1, 7, 59));
     assert!(env.core.compose(&env.registry, &fake).unwrap().is_none());
@@ -293,8 +295,7 @@ fn owner_message_at_night_is_composed_after_quiet_hours_and_delivered_once() {
     let slips = env.slips();
     assert_eq!(slips.len(), 1);
     assert!(slips[0].contains("Mesajın: REPLY-SENTINEL saat kaç?"));
-    assert!(slips[0].contains("owner_reply:"));
-    assert!(slips[0].contains("local_time=08:00"));
+    assert!(slips[0].contains("Saat sekiz."));
     let chain = env.explain(&id);
     let text = chain.to_string();
     assert!(!text.contains("SENTINEL"), "{text}");
@@ -354,7 +355,7 @@ fn provider_failure_prints_the_fallback_and_is_traced() {
     assert!(env.core.tick(&env.registry).unwrap());
     assert!(env.slips()[0].contains("Günaydın. 2 Kasım 2026, Pazartesi."));
     assert!(env.slips()[0].contains("Dün: 0 not, 0 bastırılan, 0 mesaj."));
-    assert!(env.slips()[0].contains("Hava bilgisi yok."));
+    assert!(!env.slips()[0].contains("Hava"));
     assert_eq!(env.row(&id)["state"], "delivered");
     let usage = env.core.provider_usage(None).unwrap();
     assert_eq!(usage[0]["connector"], "disabled");
@@ -587,7 +588,11 @@ fn weather_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) 
 fn weather_is_cached_in_sqlite_and_feeds_the_summary_fresh_stale_or_absent() {
     // The fixture is for 2026-10-31 (Istanbul).
     let day = |h: u32, m: u32| local(0, h, m) - TimeDelta::days(2);
-    let mut env = Env::new(RuntimeConfig::default(), day(8, 0));
+    let config = RuntimeConfig {
+        summary_weather: true,
+        ..Default::default()
+    };
+    let mut env = Env::new(config, day(8, 0));
     assert!(env.core.weather_facts().unwrap().is_null());
     let (url, hits) = weather_server();
     let config = neith_weather::WeatherConfig::new(41.0, 29.0)

@@ -5,7 +5,14 @@
 //! phrased by a provider in [`Core::compose`], outside any transaction, with a
 //! deterministic Turkish fallback text. Every call is traced in
 //! `provider_calls`; nothing here logs message content.
-use crate::{audit, policy, record_event, weather, Core, Registry, RuntimeConfig, DAY};
+//!
+//! Behaviours listed in `[tools] compose_behaviours` (by default the owner
+//! reply, job firings and proactive alerts) are worded through the tool loop
+//! (ADR 015): structured output `{"text": …}` with tools before it. Weather is
+//! no longer a default fact (owner decision 2026-11-01): the model asks the
+//! `weather` tool, and the daily summary carries it only with
+//! `[behaviours] summary_weather = true`.
+use crate::{audit, policy, record_event, tools, weather, Core, Registry, RuntimeConfig, DAY};
 use anyhow::{ensure, Result};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Utc};
 use neith_contracts::*;
@@ -151,7 +158,6 @@ pub(crate) fn daily_summary(
     let mut facts = json!({
         "date": today.to_string(),
         "weekday": config.weekday_tr(now),
-        "weather": weather::facts(conn, config, now)?,
         "yesterday": {
             "date": yesterday.to_string(),
             "spoken": spoken.len(),
@@ -159,6 +165,9 @@ pub(crate) fn daily_summary(
             "owner_messages": owner.len(),
         },
     });
+    if config.summary_weather {
+        facts["weather"] = weather::facts(conn, config, now)?;
+    }
     if let Some((_, e)) = &echo {
         facts["echo"] = e.clone();
     }
@@ -283,7 +292,7 @@ pub(crate) fn fit(mut text: String, max: usize) -> String {
     text
 }
 
-const MONTHS: [&str; 12] = [
+pub(crate) const MONTHS: [&str; 12] = [
     "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül", "Ekim",
     "Kasım", "Aralık",
 ];
@@ -322,11 +331,15 @@ pub fn fallback_text(behaviour: &str, facts: &Value) -> String {
                 .as_object()
                 .map(|m| m.values().filter_map(Value::as_u64).sum())
                 .unwrap_or(0);
+            // The weather line only when the summary carries weather facts.
+            let weather = facts
+                .get("weather")
+                .map(|w| format!("\n{}", weather_line(w)))
+                .unwrap_or_default();
             let mut text = format!(
-                "Günaydın. {}, {}.\n{}\nDün: {} not, {} bastırılan, {} mesaj.",
+                "Günaydın. {}, {}.{weather}\nDün: {} not, {} bastırılan, {} mesaj.",
                 long_date(facts["date"].as_str().unwrap_or("")),
                 facts["weekday"].as_str().unwrap_or(""),
-                weather_line(&facts["weather"]),
                 y["spoken"].as_u64().unwrap_or(0),
                 suppressed,
                 y["owner_messages"].as_u64().unwrap_or(0),
@@ -460,11 +473,11 @@ impl Core {
     /// no request yet, asks `provider` for the wording with no transaction open,
     /// then stores the `DeliveryRequest` (provider text or the fallback) and the
     /// trace. A crash between the call and the store composes again; nothing was
-    /// printed. Skipped while paused. `registry` is not consulted yet; wording
-    /// does not depend on the instrument.
+    /// printed. Skipped while paused. `registry` tells whether the instrument
+    /// is a call (a tool-loop answer may then attach a clip).
     pub fn compose(
         &mut self,
-        _registry: &Registry,
+        registry: &Registry,
         provider: &dyn Provider,
     ) -> Result<Option<Composition>> {
         let paused: String =
@@ -475,16 +488,16 @@ impl Core {
         if paused == "true" {
             return Ok(None);
         }
-        let row: Option<(String, String, String)> = self
+        let row: Option<(String, String, String, String)> = self
             .conn
             .query_row(
-                "SELECT event_id,body,behaviour FROM events WHERE state='pending' AND request IS NULL \
+                "SELECT event_id,body,behaviour,instrument FROM events WHERE state='pending' AND request IS NULL \
                  AND behaviour IS NOT NULL AND instrument IS NOT NULL ORDER BY rowid LIMIT 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((id, body, behaviour)) = row else {
+        let Some((id, body, behaviour, instrument)) = row else {
             return Ok(None);
         };
         let event: Event = serde_json::from_str(&body)?;
@@ -496,38 +509,53 @@ impl Core {
                 "date": local.format("%Y-%m-%d").to_string(),
                 "weekday": self.config.weekday_tr(now),
                 "local_time": local.format("%H:%M").to_string(),
-                "weather": weather::facts(&self.conn, &self.config, now)?,
             })
         } else {
             serde_json::from_str(&event.payload.message).unwrap_or(Value::Null)
         };
-        let timeout = u64::from(self.config.provider.timeout_s);
-        // The worker cannot refresh its heartbeat during the call: promise a
-        // return by the deadline so `health` stays green (see `healthy`).
-        self.conn.execute(
-            "UPDATE settings SET value=?1 WHERE key='heartbeat'",
-            [(now.timestamp() + i64::try_from(timeout)? + 5).to_string()],
-        )?;
-        let request = ComposeRequest::new(
-            behaviour.clone(),
-            facts.clone(),
-            max_chars(&behaviour),
-            Duration::from_secs(timeout),
-        );
-        let composed = with_fallback(provider, &request, &fallback_text(&behaviour, &facts));
+        let fallback = fallback_text(&behaviour, &facts);
+        let is_call = registry.get(&instrument).is_some_and(|i| i.is_call());
+        let looped = self
+            .config
+            .tools
+            .compose_behaviours
+            .iter()
+            .any(|b| b.replace('.', "_") == behaviour.replace('.', "_"));
+        let (composed, lp) = if looped {
+            self.compose_loop(provider, &behaviour, &event, facts, is_call, &fallback)?
+        } else {
+            let timeout = u64::from(self.config.provider.timeout_s);
+            // The worker cannot refresh its heartbeat during the call: promise a
+            // return by the deadline so `health` stays green (see `healthy`).
+            self.conn.execute(
+                "UPDATE settings SET value=?1 WHERE key='heartbeat'",
+                [(now.timestamp() + i64::try_from(timeout)? + 5).to_string()],
+            )?;
+            let request = ComposeRequest::new(
+                behaviour.clone(),
+                facts.clone(),
+                max_chars(&behaviour),
+                Duration::from_secs(timeout),
+            );
+            (with_fallback(provider, &request, &fallback), None)
+        };
         let done = self.clock.now();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let call = record_usage(
-            &tx,
-            &UsageRecord {
-                at: done,
-                behaviour: behaviour.clone(),
-                event_id: Some(event.event_id),
-                usage: composed.usage.clone(),
-            },
-        )?;
+        // The tool loop traces each of its calls itself.
+        let call = match lp.as_ref().and_then(|l| l.provider_calls.last()) {
+            Some(call) => *call,
+            None => record_usage(
+                &tx,
+                &UsageRecord {
+                    at: done,
+                    behaviour: behaviour.clone(),
+                    event_id: Some(event.event_id),
+                    usage: composed.usage.clone(),
+                },
+            )?,
+        };
         let open: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM events WHERE event_id=?1 AND state='pending' AND request IS NULL)",
             [&id],
@@ -539,6 +567,8 @@ impl Core {
             } else {
                 fit(composed.text.clone(), MAX_INTENT_BYTES)
             };
+            let clip = lp.as_ref().filter(|_| is_call).and_then(|l| l.media());
+            let segments = clip.map(|c| tools::media::segments(&composed.text, c));
             let request = DeliveryRequest {
                 delivery_id: event.event_id,
                 event_id: event.event_id,
@@ -546,14 +576,21 @@ impl Core {
                 intent: MessageIntent {
                     text,
                     privacy: event.privacy,
+                    segments,
                 },
             };
+            if let Some(c) = clip {
+                tools::media::attach(&tx, &id, c)?;
+            }
             tx.execute(
                 "UPDATE events SET request=?1 WHERE event_id=?2",
                 params![serde_json::to_string(&request)?, id],
             )?;
-            let detail = json!({"provider_call":call,"connector":composed.usage.connector,
+            let mut detail = json!({"provider_call":call,"connector":composed.usage.connector,
                                 "outcome":composed.usage.outcome});
+            if let Some(l) = &lp {
+                detail["tools"] = l.summary();
+            }
             audit(
                 &tx,
                 done,
@@ -575,6 +612,67 @@ impl Core {
             provider_call: call,
             stored: open,
         }))
+    }
+
+    /// The compose step through the tool loop: final answer `{"text": …}`;
+    /// a missing or empty text is the deterministic fallback. Created jobs are
+    /// restated in the text.
+    fn compose_loop(
+        &mut self,
+        provider: &dyn Provider,
+        behaviour: &str,
+        event: &Event,
+        facts: Value,
+        call: bool,
+        fallback: &str,
+    ) -> Result<(neith_providers::Composed, Option<tools::LoopOutcome>)> {
+        let max = max_chars(behaviour);
+        let context = if behaviour == "owner_reply" {
+            tools::Context::Owner
+        } else {
+            tools::Context::Behaviour
+        };
+        let final_schema = json!({"type": "object", "additionalProperties": false,
+            "required": ["text"], "properties": {"text": {"type": "string", "maxLength": max}}});
+        let lp = self.tool_loop(
+            provider,
+            tools::LoopRequest {
+                behaviour,
+                event_id: Some(event.event_id),
+                facts,
+                final_schema,
+                max_chars: max,
+                context,
+                call_possible: call,
+            },
+        )?;
+        let text = lp
+            .value
+            .as_ref()
+            .and_then(|v| v["text"].as_str())
+            .map(|t| neith_providers::sanitize_text(t, max))
+            .filter(|t| !t.is_empty());
+        let outcome = match (&lp.value, &text) {
+            (Some(_), Some(_)) => lp.outcome.clone(),
+            (Some(_), None) => "fallback_empty".to_owned(),
+            (None, _) => lp.outcome.clone(),
+        };
+        let text = tools::jobs::restate(
+            &text.unwrap_or_else(|| neith_providers::sanitize_text(fallback, max)),
+            &lp.confirms,
+        );
+        let usage = neith_providers::Usage {
+            outcome,
+            ..neith_providers::Usage::empty(&lp.connector, Duration::ZERO, "")
+        };
+        Ok((
+            neith_providers::Composed {
+                text,
+                json: lp.value.clone(),
+                usage,
+            },
+            Some(lp),
+        ))
     }
 
     /// `machinectl provider usage`: totals per local day and connector (calls,

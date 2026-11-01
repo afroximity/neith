@@ -123,6 +123,69 @@ impl Default for DispositionSettings {
     }
 }
 
+/// Every tool the model may be offered (ADR 015).
+pub const TOOL_NAMES: &[&str] = &[
+    "web_search",
+    "fetch_page",
+    "weather",
+    "memory_search",
+    "remember",
+    "create_reminder",
+    "create_job",
+    "list_jobs",
+    "cancel_job",
+    "play_clip",
+];
+
+/// `[tools]` (ADR 015): the tool loop of the model and its backends.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolSettings {
+    /// Whether the model may call tools at all; off means one final answer.
+    pub enabled: bool,
+    /// Tool rounds before the model is asked for a final answer, `0..=8`.
+    pub max_rounds: u32,
+    /// Largest tool result handed back to the model, in bytes, `512..=16384`.
+    pub max_result_bytes: usize,
+    /// Wall time of one loop in seconds, `10..=600`.
+    pub wall_s: u32,
+    /// Tools offered (a subset of [`TOOL_NAMES`]).
+    pub offer: Vec<String>,
+    /// Behaviours worded in the compose step through the tool loop (JSON output).
+    pub compose_behaviours: Vec<String>,
+    /// Search and fetch service socket (spec interface 3).
+    pub search_socket: PathBuf,
+    /// Media clip service socket (spec interface 4).
+    pub media_socket: PathBuf,
+    /// Language hint of searches (`[a-z]{2,3}`).
+    pub search_lang: String,
+    /// Deadline of one search or fetch, `1..=120` seconds.
+    pub search_timeout_s: u32,
+    /// Deadline of one clip request, `1..=300` seconds.
+    pub media_timeout_s: u32,
+    /// `source` of clip requests: `local`, `yt-dlp` or `any`.
+    pub media_source: String,
+}
+impl Default for ToolSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_rounds: 4,
+            max_result_bytes: 4096,
+            wall_s: 180,
+            offer: TOOL_NAMES.iter().map(|t| (*t).to_owned()).collect(),
+            compose_behaviours: ["owner_reply", "job_fire", "proactive_alert"]
+                .map(String::from)
+                .to_vec(),
+            search_socket: PathBuf::from("/run/neith/search.sock"),
+            media_socket: PathBuf::from("/run/neith/media.sock"),
+            search_lang: "tr".into(),
+            search_timeout_s: 20,
+            media_timeout_s: 120,
+            media_source: "any".into(),
+        }
+    }
+}
+
 /// `[retention]` (M2-05): ages in days after which the daily retention pass
 /// redacts or deletes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -170,6 +233,11 @@ pub struct RuntimeConfig {
     pub telephony: TelephonySettings,
     pub stt: SttSettings,
     pub disposition: DispositionSettings,
+    /// The tool loop (ADR 015).
+    pub tools: ToolSettings,
+    /// Whether the daily summary carries a weather line (owner decision
+    /// 2026-11-01: weather is a tool, not a default fact; default false).
+    pub summary_weather: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -189,6 +257,8 @@ impl Default for RuntimeConfig {
             telephony: TelephonySettings::default(),
             stt: SttSettings::default(),
             disposition: DispositionSettings::default(),
+            tools: ToolSettings::default(),
+            summary_weather: false,
         }
     }
 }
@@ -218,6 +288,24 @@ struct File {
     stt: SttFile,
     #[serde(default)]
     disposition: DispositionFile,
+    #[serde(default)]
+    tools: ToolsFile,
+}
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ToolsFile {
+    enabled: Option<bool>,
+    max_rounds: Option<u32>,
+    max_result_bytes: Option<usize>,
+    wall_s: Option<u32>,
+    offer: Option<Vec<String>>,
+    compose_behaviours: Option<Vec<String>>,
+    search_socket: Option<String>,
+    media_socket: Option<String>,
+    search_lang: Option<String>,
+    search_timeout_s: Option<u32>,
+    media_timeout_s: Option<u32>,
+    media_source: Option<String>,
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -271,6 +359,7 @@ struct Behaviours {
     daily_summary: Option<bool>,
     daily_summary_at: Option<String>,
     pattern_notice: Option<bool>,
+    summary_weather: Option<bool>,
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -342,6 +431,8 @@ impl RuntimeConfig {
             telephony: TelephonySettings::default(),
             stt: SttSettings::default(),
             disposition: DispositionSettings::default(),
+            tools: ToolSettings::default(),
+            summary_weather: false,
         }
     }
     pub fn from_toml(text: &str) -> Result<Self> {
@@ -520,6 +611,78 @@ impl RuntimeConfig {
         if let Some(on) = file.behaviours.pattern_notice {
             c.pattern_notice = on;
         }
+        if let Some(on) = file.behaviours.summary_weather {
+            c.summary_weather = on;
+        }
+        let t = file.tools;
+        if let Some(on) = t.enabled {
+            c.tools.enabled = on;
+        }
+        if let Some(n) = t.max_rounds {
+            ensure!(n <= 8, "tools max_rounds must be 0..=8");
+            c.tools.max_rounds = n;
+        }
+        if let Some(n) = t.max_result_bytes {
+            ensure!(
+                (512..=16_384).contains(&n),
+                "tools max_result_bytes must be 512..=16384"
+            );
+            c.tools.max_result_bytes = n;
+        }
+        if let Some(n) = t.wall_s {
+            ensure!((10..=600).contains(&n), "tools wall_s must be 10..=600");
+            c.tools.wall_s = n;
+        }
+        if let Some(offer) = t.offer {
+            for name in &offer {
+                ensure!(
+                    TOOL_NAMES.contains(&name.as_str()),
+                    "unknown tool in tools offer"
+                );
+            }
+            c.tools.offer = offer;
+        }
+        if let Some(list) = t.compose_behaviours {
+            ensure!(
+                list.len() <= 16 && list.iter().all(|b| neith_providers::is_identifier(b)),
+                "tools compose_behaviours must be behaviour names"
+            );
+            c.tools.compose_behaviours = list;
+        }
+        if let Some(socket) = t.search_socket {
+            c.tools.search_socket = socket_path("tools search_socket", socket)?;
+        }
+        if let Some(socket) = t.media_socket {
+            c.tools.media_socket = socket_path("tools media_socket", socket)?;
+        }
+        if let Some(l) = t.search_lang {
+            ensure!(
+                (2..=3).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_lowercase()),
+                "tools search_lang must be a 2..3 letter code"
+            );
+            c.tools.search_lang = l;
+        }
+        if let Some(n) = t.search_timeout_s {
+            ensure!(
+                (1..=120).contains(&n),
+                "tools search_timeout_s must be 1..=120"
+            );
+            c.tools.search_timeout_s = n;
+        }
+        if let Some(n) = t.media_timeout_s {
+            ensure!(
+                (1..=300).contains(&n),
+                "tools media_timeout_s must be 1..=300"
+            );
+            c.tools.media_timeout_s = n;
+        }
+        if let Some(source) = t.media_source {
+            ensure!(
+                ["local", "yt-dlp", "any"].contains(&source.as_str()),
+                "tools media_source must be local, yt-dlp or any"
+            );
+            c.tools.media_source = source;
+        }
         Ok(c)
     }
     /// Applies `NEITH_PROVIDER` (when set and non-empty) over `[provider] connector`.
@@ -647,6 +810,8 @@ impl RuntimeConfig {
                           "engine": self.telephony.engine},
             "stt": self.stt.connector,
             "disposition": {"silence_p": self.disposition.silence_p, "echo_p": self.disposition.echo_p},
+            "tools": {"enabled": self.tools.enabled, "max_rounds": self.tools.max_rounds,
+                      "offer": self.tools.offer},
         })
     }
 }

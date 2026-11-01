@@ -142,6 +142,7 @@ pub(crate) fn redact(conn: &Connection, now: DateTime<Utc>, id: &str) -> Result<
         .map(|r| -> Result<String> {
             let mut request: DeliveryRequest = serde_json::from_str(&r)?;
             request.intent.text = REDACTED.into();
+            request.intent.segments = None;
             Ok(serde_json::to_string(&request)?)
         })
         .transpose()?;

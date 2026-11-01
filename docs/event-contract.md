@@ -26,3 +26,5 @@ Lifecycle: `pending -> delivered | failed`; ineligible intake becomes `suppresse
 Schema evolution is explicit: adding/changing accepted fields requires a contract-version decision, compatibility tests, and (if stored shape changes) a database migration. Do not silently accept incompatible versions. Versioned schema support is not a generalized migration framework.
 
 One event creates at most one M0 delivery request, so delivery ID equals event ID. Multiple attempts retain that delivery ID. Receipts identify the event, delivery, adapter, start/end timestamps, result, and relative artifact path. Memory records identify when a witness was durably accepted, without adding speculative memory semantics.
+
+Interactive calls (ADR 015): `MessageIntent` may carry optional `segments` (`{"tts"}`, `{"audio":"clips/<file>.wav"}`, `{"pause_ms"}`, `{"collect":{max_digits,timeout_s,valid}}`), which only the `speech` driver uses; every other driver prints `text`. The field is omitted when unset, so existing requests and payloads are byte-identical; retention redaction drops the segments with the text.

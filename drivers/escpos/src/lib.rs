@@ -216,6 +216,7 @@ mod tests {
             intent: MessageIntent {
                 text: text.into(),
                 privacy: Privacy::Public,
+                segments: None,
             },
         }
     }

@@ -1,6 +1,6 @@
 # Architecture (M0 core, M1 instrument model, M2 policy and behaviours)
 
-M1 replaced the single wired adapter with configured instruments; see [ADR 003](decisions/003-instrument-model.md). M1-05 split the worker step into two transactions with dead-letter recovery; see [ADR 004](decisions/004-crash-safe-dispatch.md) and "Dispatch" below. M1-06/M1-07 added the per-instrument delivery gate, rolling output budgets and the audit log; see [ADR 005](decisions/005-delivery-gate-and-budgets.md) and "Gate, budgets, audit" below. M2-01/M2-02 added the runtime config, clock, scheduler heartbeat, policy pipeline and decision chain; see [ADR 006](decisions/006-runtime-config-clock-policy.md) and "Policy v2 and scheduler" below. M2-03..M2-08 added the provider connector and gateway, the compose step, episodic memory, retention, the behaviours and the accelerated-week simulation; see [ADR 007](decisions/007-provider-connector-and-gateway.md), [ADR 008](decisions/008-compose-memory-retention-behaviours.md) and "M2 worker steps" below. M4+M5 added the call channel (`owner.call`, `speech` driver, `telephony` transport, the call worker lane and the `telephone.unanswered` voicemail event); see [ADR 010](decisions/010-call-channel.md) and "Call lane" below. Phone batch 2 added inbound phone messages (recordings, a speech-to-text connector, the model's disposition, the envelope and seeded dice), instrument roles and multi-class printers, and call atmosphere; see [ADR 014](decisions/014-inbound-phone-disposition-dice.md) and "Inbound phone" below. The rest of this document describes the M0 core.
+M1 replaced the single wired adapter with configured instruments; see [ADR 003](decisions/003-instrument-model.md). M1-05 split the worker step into two transactions with dead-letter recovery; see [ADR 004](decisions/004-crash-safe-dispatch.md) and "Dispatch" below. M1-06/M1-07 added the per-instrument delivery gate, rolling output budgets and the audit log; see [ADR 005](decisions/005-delivery-gate-and-budgets.md) and "Gate, budgets, audit" below. M2-01/M2-02 added the runtime config, clock, scheduler heartbeat, policy pipeline and decision chain; see [ADR 006](decisions/006-runtime-config-clock-policy.md) and "Policy v2 and scheduler" below. M2-03..M2-08 added the provider connector and gateway, the compose step, episodic memory, retention, the behaviours and the accelerated-week simulation; see [ADR 007](decisions/007-provider-connector-and-gateway.md), [ADR 008](decisions/008-compose-memory-retention-behaviours.md) and "M2 worker steps" below. M4+M5 added the call channel (`owner.call`, `speech` driver, `telephony` transport, the call worker lane and the `telephone.unanswered` voicemail event); see [ADR 010](decisions/010-call-channel.md) and "Call lane" below. Phone batch 2 added inbound phone messages (recordings, a speech-to-text connector, the model's disposition, the envelope and seeded dice), instrument roles and multi-class printers, and call atmosphere; see [ADR 014](decisions/014-inbound-phone-disposition-dice.md) and "Inbound phone" below. Capabilities batch 1 added the tool loop and the model's tools; see [ADR 015](decisions/015-tool-loop-and-core-tools.md) and "Tool loop" below. The rest of this document describes the M0 core.
 
 One process runs the worker; the same `machinectl` executable opens the local database for operator commands. There is one Compose service, no exposed port, and no service bus. The Rust workspace keeps device code out of Core lifecycle logic.
 
@@ -110,6 +110,19 @@ claim/complete as for any job (gate, budget, pause, crash safety; reply calls ne
 ```
 
 The `run` loop order becomes schedule → compose → dispose → print tick; the call lane and the inbound worker run on their own threads and connections, and `run` exits non-zero if either stops. Schema 6 adds the `recordings` table (private `transcript` and `reason`). Speech-to-text, like the model, is a connector (`disabled`, `fake`, `service`); the service picks a local model or a cloud endpoint.
+
+### Tool loop (capabilities batch 1, ADR 015)
+
+```text
+Core::dispose / Core::compose (behaviours in [tools] compose_behaviours), no transaction open:
+  ask {anyOf: [final, tool_1 … tool_n]} ──"tool"──> core checks offer + args ─> run tool ─> audit tool_call
+        ^                                                                         │
+        └──────────── facts.tool_results += {round, tool, args, result ≤ 4 KiB} ◄─┘
+  ──"final"──> the caller's answer (+ jobs → JobStore, + media → call segments)
+  max_rounds / wall_s reached → one final-only ask → else the deterministic fallback
+```
+
+Tools live in `core/src/tools/`: socket clients for the search and media services (one NDJSON request per connection), the cached weather, private memory (`memory_search`, `remember`), jobs through the `JobStore` trait (a stub on `Core` until the jobs store is bound), and `play_clip`. A clip attached to a call reply becomes `MessageIntent.segments` → `CallIntent.segments` → the telephony request; the receipt's `collected` digit becomes a private `taste` episode in the completion transaction. Arguments and results stay in the facts of that answer only.
 
 ### Preview, demo and scenarios (M1-09)
 
