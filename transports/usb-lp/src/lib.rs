@@ -161,6 +161,7 @@ mod tests {
             intent: MessageIntent {
                 text: "x".into(),
                 privacy: Privacy::Public,
+                segments: None,
             },
         }
     }

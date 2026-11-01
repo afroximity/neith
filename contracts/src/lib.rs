@@ -86,6 +86,116 @@ impl Event {
 pub struct MessageIntent {
     pub text: String,
     pub privacy: Privacy,
+    /// Interactive call segments (ADR 015, spec interface 5): spoken text, a
+    /// clip, a pause, a digit collect. Only the `speech` driver uses them; every
+    /// other driver prints `text`. Omitted when unset, so older requests stay
+    /// byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments: Option<Vec<CallSegment>>,
+}
+impl MessageIntent {
+    /// A plain text intent without call segments.
+    pub fn new(text: impl Into<String>, privacy: Privacy) -> Self {
+        Self {
+            text: text.into(),
+            privacy,
+            segments: None,
+        }
+    }
+}
+
+/// One step of an interactive call (spec interface 5), serialized as
+/// `{"tts":"..."}`, `{"audio":"clips/<file>.wav"}`, `{"pause_ms":800}` or
+/// `{"collect":{"max_digits":1,"timeout_s":8,"valid":"12"}}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CallSegment {
+    Tts(String),
+    Audio(String),
+    PauseMs(u32),
+    Collect(Collect),
+}
+/// DTMF collection after the preceding segments.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Collect {
+    pub max_digits: u8,
+    pub timeout_s: u32,
+    /// Accepted digits, e.g. `"12"`; anything else is ignored by the daemon.
+    pub valid: String,
+}
+impl CallSegment {
+    /// Most segments in one call.
+    pub const MAX_SEGMENTS: usize = 16;
+    /// Longest pause segment.
+    pub const MAX_PAUSE_MS: u32 = 10_000;
+    /// Whether `path` is a playable clip: `clips/` + a relative path of
+    /// `[A-Za-z0-9._-]` components ending in `.wav`, no `..`, at most 200 bytes.
+    pub fn valid_clip_path(path: &str) -> bool {
+        let Some(rest) = path.strip_prefix("clips/") else {
+            return false;
+        };
+        path.len() <= 200
+            && rest.ends_with(".wav")
+            && rest.split('/').all(|c| {
+                !c.is_empty()
+                    && !c.starts_with('.')
+                    && c.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+    }
+    /// Checks a segment list: 1..=16 segments, at most one collect, at most
+    /// 1000 spoken characters in total, no control characters, clip paths
+    /// under `clips/`, pauses up to 10 s, collect bounds.
+    pub fn validate_all(segments: &[CallSegment]) -> Result<()> {
+        ensure!(
+            (1..=Self::MAX_SEGMENTS).contains(&segments.len()),
+            "call needs 1..=16 segments"
+        );
+        let mut spoken = 0;
+        let mut collects = 0;
+        for s in segments {
+            match s {
+                Self::Tts(t) => {
+                    ensure!(!t.trim().is_empty(), "empty tts segment");
+                    ensure!(
+                        !t.chars().any(char::is_control),
+                        "tts segment contains control characters"
+                    );
+                    spoken += t.chars().count();
+                }
+                Self::Audio(p) => ensure!(Self::valid_clip_path(p), "invalid clip path"),
+                Self::PauseMs(ms) => {
+                    ensure!(*ms <= Self::MAX_PAUSE_MS, "pause_ms must be 0..=10000")
+                }
+                Self::Collect(c) => {
+                    collects += 1;
+                    ensure!(
+                        (1..=8).contains(&c.max_digits),
+                        "collect max_digits must be 1..=8"
+                    );
+                    ensure!(
+                        (1..=30).contains(&c.timeout_s),
+                        "collect timeout_s must be 1..=30"
+                    );
+                    ensure!(
+                        !c.valid.is_empty()
+                            && c.valid.len() <= 12
+                            && c.valid
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || b"*#".contains(&b)),
+                        "collect valid must be 1..=12 DTMF digits"
+                    );
+                }
+            }
+        }
+        ensure!(collects <= 1, "at most one collect segment");
+        ensure!(
+            spoken <= CallIntent::MAX_TEXT_CHARS,
+            "segments speak more than 1000 characters"
+        );
+        Ok(())
+    }
 }
 /// Channel-neutral request: instrument selection is stored separately by Core.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -190,6 +300,11 @@ pub struct CallIntent {
     /// leaves the choice to the daemon's configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+    /// Interactive segments (ADR 015, spec interface 5); the daemon plays them
+    /// instead of `text`, which then holds the spoken parts joined for previews.
+    /// Omitted when unset, so plain text calls stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments: Option<Vec<CallSegment>>,
 }
 impl CallIntent {
     pub const MEDIA_TYPE: &'static str = "application/vnd.neith.call+json";
@@ -237,6 +352,9 @@ impl CallIntent {
             Self::MAX_CALL_S.contains(&self.max_call_s),
             "max_call_s must be 10..=300"
         );
+        if let Some(segments) = &self.segments {
+            CallSegment::validate_all(segments)?;
+        }
         Ok(())
     }
 }
@@ -435,6 +553,7 @@ mod tests {
             max_call_s: 90,
             atmosphere: None,
             engine: None,
+            segments: None,
         };
         intent.validate().unwrap();
         assert!(!serde_json::to_string(&intent)

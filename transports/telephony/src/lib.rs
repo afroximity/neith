@@ -61,6 +61,10 @@ pub struct CallRequest {
     /// Preferred text-to-speech engine; omitted when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+    /// Interactive segments (ADR 015, spec interface 5); the daemon plays them
+    /// instead of `text`. Omitted when unset: plain requests stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments: Option<Vec<CallSegment>>,
 }
 /// One call response line. Unknown fields are ignored for forward compatibility.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -77,6 +81,43 @@ pub struct CallResponse {
     pub audio_ms: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
+    /// Digits collected by a `collect` segment (`""` when none were pressed).
+    #[serde(default)]
+    pub collected: Option<String>,
+    /// Per-segment timings reported by the daemon (numbers only are kept).
+    #[serde(default)]
+    pub segments: Option<serde_json::Value>,
+}
+/// DTMF digits only, at most 16; anything else is dropped.
+fn dtmf(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_digit() || "*#ABCD".contains(*c))
+        .take(16)
+        .collect()
+}
+/// The numeric fields (and a short `kind` code) of each reported segment.
+fn segment_timings(v: &serde_json::Value) -> serde_json::Value {
+    let items = v.as_array().map(Vec::as_slice).unwrap_or_default();
+    serde_json::Value::Array(
+        items
+            .iter()
+            .take(CallSegment::MAX_SEGMENTS)
+            .map(|item| {
+                let mut out = serde_json::Map::new();
+                if let Some(map) = item.as_object() {
+                    for (k, v) in map.iter().take(8) {
+                        if !is_code(k) {
+                            continue;
+                        }
+                        if v.is_number() || (k == "kind" && v.as_str().is_some_and(is_code)) {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                serde_json::Value::Object(out)
+            })
+            .collect(),
+    )
 }
 #[derive(Debug, Deserialize)]
 struct HealthResponse {
@@ -308,6 +349,7 @@ impl Telephony {
             max_call_s: intent.max_call_s,
             atmosphere: intent.atmosphere.clone(),
             engine: intent.engine.clone(),
+            segments: intent.segments.clone(),
         };
         let mut line = serde_json::to_vec(&request).map_err(|_| code::INVALID)?;
         line.push(b'\n');
@@ -322,6 +364,19 @@ impl Telephony {
         let error = response
             .error
             .map(|e| if is_code(&e) { e } else { "other".into() });
+        let mut detail = serde_json::json!({
+            "endpoint": self.endpoint, "outcome": "answered", "ring_ms": response.ring_ms,
+            "talk_ms": response.talk_ms, "audio_ms": response.audio_ms,
+            "audio_sha256": sha, "error": error,
+        });
+        // Interactive calls (ADR 015): the collected digits and segment timings.
+        if intent.segments.is_some() {
+            detail["collected"] =
+                serde_json::json!(response.collected.as_deref().map(dtmf).unwrap_or_default());
+            if let Some(t) = &response.segments {
+                detail["segments"] = segment_timings(t);
+            }
+        }
         Ok(DeliveryReceipt {
             event_id: job.request.event_id,
             delivery_id: job.request.delivery_id,
@@ -330,11 +385,7 @@ impl Telephony {
             completed_at: Utc::now(),
             result: AckLevel::Answered,
             artifact: None,
-            detail: Some(serde_json::json!({
-                "endpoint": self.endpoint, "outcome": "answered", "ring_ms": response.ring_ms,
-                "talk_ms": response.talk_ms, "audio_ms": response.audio_ms,
-                "audio_sha256": sha, "error": error,
-            })),
+            detail: Some(detail),
         })
     }
 }
@@ -450,6 +501,7 @@ mod tests {
             max_call_s: 90,
             atmosphere: None,
             engine: None,
+            segments: None,
         }
     }
     fn request() -> DeliveryRequest {
@@ -460,6 +512,7 @@ mod tests {
             intent: MessageIntent {
                 text: "Merhaba".into(),
                 privacy: Privacy::Public,
+                segments: None,
             },
         }
     }
@@ -533,6 +586,61 @@ mod tests {
         assert_eq!(d["talk_ms"], 5000);
         assert_eq!(d["audio_sha256"], "ab".repeat(32));
         assert!(!d.to_string().contains("Merhaba"));
+    }
+
+    #[test]
+    fn segments_are_sent_and_collected_digits_come_back() {
+        let path = socket_path();
+        let seen = serve(
+            &path,
+            answer(
+                "answered",
+                serde_json::json!({"collected": "1x", "segments": [{"kind": "tts", "ms": 900, "text": "no"}, {"kind": "audio", "ms": 30000}]}),
+            ),
+        );
+        let mut i = intent();
+        i.segments = Some(vec![
+            CallSegment::Audio("clips/a.wav".into()),
+            CallSegment::Tts("Beğendin mi?".into()),
+            CallSegment::Collect(Collect {
+                max_digits: 1,
+                timeout_s: 8,
+                valid: "12".into(),
+            }),
+        ]);
+        let payload = RenderedPayload {
+            media_type: CallIntent::MEDIA_TYPE.into(),
+            preview: "x".into(),
+            body: serde_json::to_vec(&i).unwrap(),
+        };
+        let req = request();
+        let receipt = transport(&path)
+            .send(
+                Job {
+                    instrument_id: "lab-1",
+                    request: &req,
+                },
+                &payload,
+            )
+            .unwrap();
+        let line: serde_json::Value = serde_json::from_str(&seen.recv().unwrap()).unwrap();
+        assert_eq!(line["segments"][0]["audio"], "clips/a.wav");
+        assert_eq!(line["segments"][2]["collect"]["valid"], "12");
+        serde_json::from_value::<CallRequest>(line).unwrap();
+        let d = receipt.detail.unwrap();
+        assert_eq!(d["collected"], "1");
+        assert_eq!(
+            d["segments"][0],
+            serde_json::json!({"kind": "tts", "ms": 900})
+        );
+        // A plain call has no `collected` key.
+        let path = socket_path();
+        let _ = serve(
+            &path,
+            answer("answered", serde_json::json!({"collected": "1"})),
+        );
+        let d = send(&transport(&path), &request()).unwrap().detail.unwrap();
+        assert!(d.get("collected").is_none());
     }
 
     #[test]

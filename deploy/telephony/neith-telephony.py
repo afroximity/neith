@@ -189,8 +189,8 @@ def validate_call(req, endpoints):
     if out["engine"] is not None and out["engine"] not in TTS_CHAIN:
         raise Invalid("unknown_engine")
     if "segments" in out:
-        if "text" in out:
-            raise Invalid("text_and_segments")
+        # The core also sends `text` (the spoken parts joined, ADR 015); segments win.
+        out.pop("text", None)
         out["segments"] = validate_segments(out["segments"])
     else:
         text = out.get("text")

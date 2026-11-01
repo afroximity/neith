@@ -19,20 +19,20 @@
 //! the event body; logs, status, audit and explain carry IDs, codes, keys,
 //! timings and dice rolls.
 use crate::{
-    audit, behaviour, delivery_setting, memory, model, policy, weather, Core, Registry, Routed,
+    audit, behaviour, delivery_setting, memory, policy, tools, Core, Registry, Routed,
     RuntimeConfig, DAY,
 };
 use anyhow::Result;
 use chrono::{DateTime, NaiveTime, TimeDelta, Utc};
 use neith_contracts::*;
-use neith_providers::{ComposeRequest, Provider, Usage, UsageRecord};
+use neith_providers::{Provider, Usage};
 use neith_telephony_transport::{self as telephony, RecordingMeta};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -742,7 +742,7 @@ impl Core {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// One model call for the disposition, traced in `provider_calls`.
+    /// One model call for the disposition (no tools), traced in `provider_calls`.
     fn ask(
         &mut self,
         provider: &dyn Provider,
@@ -750,44 +750,17 @@ impl Core {
         schema: &Value,
         event_id: Uuid,
     ) -> Result<(Option<Value>, Usage, i64)> {
-        let timeout = u64::from(self.config.provider.timeout_s);
-        let now = self.clock.now();
-        // Promise a return by the deadline so `health` stays green (see `healthy`).
-        self.conn.execute(
-            "UPDATE settings SET value=?1 WHERE key='heartbeat'",
-            [(now.timestamp() + i64::try_from(timeout)? + 5).to_string()],
-        )?;
-        let started = Instant::now();
-        let req = ComposeRequest::new(
+        let timeout = Duration::from_secs(u64::from(self.config.provider.timeout_s));
+        let max_chars = self.config.disposition.max_chars;
+        self.ask_json(
+            provider,
             DISPOSITION_BEHAVIOUR,
-            facts.clone(),
-            self.config.disposition.max_chars,
-            Duration::from_secs(timeout),
-        );
-        let (value, usage) = match model::compose_json(provider, &req, schema) {
-            Ok((v, usage)) => (Some(v), usage),
-            Err(e) => {
-                let outcome = format!("fallback_{}", e.kind.as_str());
-                let usage = match e.usage {
-                    Some(mut u) => {
-                        u.outcome = outcome;
-                        *u
-                    }
-                    None => Usage::empty(provider.name(), started.elapsed(), outcome),
-                };
-                (None, usage)
-            }
-        };
-        let call = behaviour::record_usage(
-            &self.conn,
-            &UsageRecord {
-                at: self.clock.now(),
-                behaviour: DISPOSITION_BEHAVIOUR.into(),
-                event_id: Some(event_id),
-                usage: usage.clone(),
-            },
-        )?;
-        Ok((value, usage, call))
+            facts,
+            schema,
+            Some(event_id),
+            max_chars,
+            timeout,
+        )
     }
 
     /// One disposition step: picks the oldest phone message awaiting its
@@ -848,7 +821,6 @@ impl Core {
             "quiet_hours": {"enabled": config.quiet_hours_enabled(), "now": config.is_quiet(now),
                             "start": config.quiet_start.format("%H:%M").to_string(),
                             "end": config.quiet_end.format("%H:%M").to_string()},
-            "weather": weather::facts(&self.conn, &config, now)?,
             "recent_episodes": self.recent_episodes()?,
             "offered_instruments": offered,
             "max_chars": max_chars,
@@ -857,6 +829,7 @@ impl Core {
             "detail": if need {"need_answer"} else {"free"}})];
         let mut model_detail = json!({});
         let mut fallback = false;
+        let mut lp = tools::LoopOutcome::default();
         let disposition = if ids.is_empty() {
             checks.push(
                 json!({"name": "offered", "passed": false, "detail": "no_offered_instrument"}),
@@ -864,19 +837,40 @@ impl Core {
             None
         } else {
             checks.push(json!({"name": "offered", "passed": true, "detail": ids.join(",")}));
-            let schema = disposition_schema(&ids, true, max_chars);
-            let (value, usage, call) = self.ask(provider, &facts, &schema, event.event_id)?;
+            // The tool loop (ADR 015): the model may search, look up memory,
+            // set reminders or prepare a clip before it decides.
+            let call_possible = offered.iter().any(|o| o["kind"] == "call");
+            lp = self.tool_loop(
+                provider,
+                tools::LoopRequest {
+                    behaviour: DISPOSITION_BEHAVIOUR,
+                    event_id: Some(event.event_id),
+                    facts: facts.clone(),
+                    final_schema: disposition_schema(&ids, true, max_chars),
+                    max_chars,
+                    context: tools::Context::Owner,
+                    call_possible,
+                },
+            )?;
+            facts = lp.facts.clone();
+            let value = lp.value.clone();
+            let call = lp.provider_calls.last().copied();
             let mut d = value
                 .as_ref()
                 .and_then(|v| parse_disposition(v, &ids, max_chars));
-            model_detail = json!({"provider_call": call, "connector": usage.connector,
-                                  "outcome": if value.is_some() && d.is_none() {"fallback_invalid".to_owned()} else {usage.outcome.clone()}});
+            model_detail = json!({"provider_call": call, "connector": lp.connector,
+                                  "outcome": if value.is_some() && d.is_none() {"fallback_invalid".to_owned()} else {lp.outcome.clone()},
+                                  "tools": lp.summary()});
             checks.push(
                 json!({"name": "model", "passed": d.is_some(), "detail": model_detail["outcome"]}),
             );
             if need && d.as_ref().is_some_and(|d| d.channel.is_none()) {
                 // Key 9: silence is not an answer. Ask once more without `none`.
                 facts["none_not_allowed"] = json!(true);
+                // The re-ask offers no tools; their results stay in the facts.
+                if let Some(map) = facts.as_object_mut() {
+                    map.remove("tools");
+                }
                 let schema = disposition_schema(&ids, false, max_chars);
                 let (value, usage, call) = self.ask(provider, &facts, &schema, event.event_id)?;
                 let again = value
@@ -920,6 +914,13 @@ impl Core {
                 }
             }
         };
+        // Every created reminder or job is restated in the reply text.
+        let disposition = disposition.map(|mut d| {
+            if !lp.confirms.is_empty() {
+                d.text = tools::jobs::restate(&d.text, &lp.confirms);
+            }
+            d
+        });
         // Dice.
         let rolls = {
             let salt = salt(&self.conn)?;
@@ -928,7 +929,9 @@ impl Core {
         let dcfg = &config.disposition;
         let mut channel = disposition.as_ref().and_then(|d| d.channel.clone());
         let model_none = disposition.is_some() && channel.is_none();
-        let silenced = channel.is_some() && !need && rolls.silence < dcfg.silence_p;
+        // A reply that confirms a reminder is never silenced by the dice.
+        let silenced =
+            channel.is_some() && !need && lp.confirms.is_empty() && rolls.silence < dcfg.silence_p;
         if silenced {
             channel = None;
         }
@@ -987,21 +990,35 @@ impl Core {
             (None, Some(_)) => ("suppressed", "disposition_silence"),
         };
         let instrument = channel.as_deref().and_then(|c| registry.get(c));
+        // A clip attached as `media` turns a call reply into segments (ADR 015).
+        let clip = instrument
+            .filter(|i| i.is_call())
+            .and_then(|_| lp.media().cloned());
         let request = match (instrument, &disposition) {
             (Some(i), Some(d)) => {
                 let call = i.is_call();
+                let text = reply_text(d, call, &said_at);
+                let segments = clip.as_ref().map(|c| {
+                    let intro = if d.text.trim().is_empty() {
+                        ""
+                    } else {
+                        text.as_str()
+                    };
+                    tools::media::segments(intro, c)
+                });
                 Some(DeliveryRequest {
                     delivery_id: event.event_id,
                     event_id: event.event_id,
                     created_at: event.created_at,
                     intent: MessageIntent {
-                        text: reply_text(d, call, &said_at),
+                        text,
                         // A call goes back on the owner's own line (ADR 014).
                         privacy: if call {
                             Privacy::Public
                         } else {
                             Privacy::Private
                         },
+                        segments,
                     },
                 })
             }
@@ -1058,6 +1075,9 @@ impl Core {
         memory::record_episode(&tx, &config, done, &event, &routed)?;
         if let Some(due) = echo_due {
             behaviour::state_set(&tx, "echo", &id, &due.timestamp().to_string())?;
+        }
+        if let (Some(c), Some(_)) = (&clip, &request) {
+            tools::media::attach(&tx, &id, c)?;
         }
         if let Some(d) = &disposition {
             tx.execute(

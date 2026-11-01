@@ -25,6 +25,7 @@ pub mod policy;
 pub mod proactive;
 pub mod simulate;
 pub mod stt;
+pub mod tools;
 pub mod weather;
 pub use behaviour::Composition;
 pub use clock::{Clock, VirtualClock};
@@ -183,6 +184,7 @@ impl FakeProvider {
         MessageIntent {
             text: observation.message.clone(),
             privacy,
+            segments: None,
         }
     }
 }
@@ -195,6 +197,7 @@ pub fn delivery_request(event: &Event, fake_provider: bool) -> DeliveryRequest {
         MessageIntent {
             text: event.payload.message.clone(),
             privacy: event.privacy,
+            segments: None,
         }
     };
     DeliveryRequest {
@@ -791,6 +794,8 @@ impl Core {
                     "UPDATE events SET state='delivered',receipt=?1,dispatch_started=NULL WHERE event_id=?2 AND state='dispatching'",
                     params![serde_json::to_string(&receipt)?, claim.event_id],
                 )?;
+                // A call that played a clip: the owner's digit is a taste (ADR 015).
+                tools::media::record_feedback(&tx, &self.config, now, &claim.event_id, &receipt)?;
                 "delivered"
             }
             (Err(code), Some(delay)) if PRE_BYTE_CODES.contains(&code) => {

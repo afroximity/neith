@@ -21,6 +21,7 @@ fn run() -> Result<()> {
         println!("machinectl provider usage [--since <hours>] | memory [--kind <kind>] [N]");
         println!("machinectl call <instrument-id> \"<text>\" [--urgent] [--wait <seconds>]   (owner call; quiet hours allow --urgent only; output has no text)");
         println!("machinectl jobs [list [all|active|done|cancelled|missed] | cancel <job-id> | add <json|->]   (owner reminders and recurring jobs; list shows titles, never notes)");
+        println!("machinectl tools | tools call <name> '<args-json>'   (the model's tools, ADR 015; call prints the result to the owner, never to logs)");
         println!("machinectl recordings [N] | recordings delete <recording-id>|--all   (phone recordings: metadata only; delete removes audio and transcript)");
         println!("machinectl scenario run <file.yaml> [--preview] | scenario replay <name> | demo printer [--preview] [--wait <seconds>]");
         println!("machinectl simulate week <scenario.yaml> [--report <path>]   (throwaway database under TMPDIR, fake provider, file simulator)");
@@ -63,6 +64,7 @@ fn run() -> Result<()> {
         "recordings" => (1..=3).contains(&args.len()),
         // Subcommands are checked by `neith_core::jobs::command`.
         "jobs" => (1..=3).contains(&args.len()),
+        "tools" => matches!(args.len(), 1 | 4),
         _ => args.len() == 1,
     };
     ensure!(arguments_ok, "invalid command arguments");
@@ -309,6 +311,16 @@ fn run() -> Result<()> {
                 );
             }
             _ => bail!("usage: machinectl recordings [N] | recordings delete <id>|--all"),
+        },
+        "tools" => match &args[1..] {
+            [] => println!("{}", core.tools_status()),
+            [call, name, json_args] if call == "call" => {
+                let tool_args: serde_json::Value = serde_json::from_str(json_args)
+                    .map_err(|_| anyhow::anyhow!("tool args must be a JSON object"))?;
+                ensure!(tool_args.is_object(), "tool args must be a JSON object");
+                println!("{}", core.call_tool(name, &tool_args)?);
+            }
+            _ => bail!("usage: machinectl tools | tools call <name> <args-json>"),
         },
         "inject" => {
             let mut bytes = Vec::new();

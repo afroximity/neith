@@ -111,9 +111,13 @@ class ValidationTests(unittest.TestCase):
         self.assertNotIn("segments", out)
         self.assertEqual(out["text"], call_request()["text"])
 
+    def test_segments_win_over_text(self):
+        out = tel.validate_call(dict(seg_request(), text="x"), self.endpoints)
+        self.assertNotIn("text", out)
+        self.assertIn("segments", out)
+
     def test_rejections(self):
         cases = {
-            "text_and_segments": dict(seg_request(), text="x"),
             "bad_segments": seg_request([]),
             "bad_segment": seg_request([{"tts": "a", "pause_ms": 100}]),
             "bad_segment_tts": seg_request([{"tts": " \n "}]),

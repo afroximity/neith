@@ -102,6 +102,14 @@ docker compose exec -T neith machinectl jobs add '{"title":"Çöpleri çıkar","
 docker compose exec -T neith machinectl jobs add '{"title":"Diş hekimi","at":"2026-11-05T09:30","lead":["P1D","PT1H"],"channel_hint":"call"}'
 docker compose exec -T neith machinectl jobs list [all|done|cancelled|missed]   # titles, never notes
 docker compose exec -T neith machinectl jobs cancel <job-id>
+
+## Tools (capabilities batch 1)
+
+Before it answers a phone message, a typed message or a behaviour that opts in, the model may ask for a few tools through structured output, so this works with every connector: `web_search` and `fetch_page` (the search service on `var/run/search.sock`), `weather` (the cached reading; weather is no longer a fact of every prompt, and the daily summary carries it only with `[behaviours] summary_weather = true`), `memory_search` and `remember` (private, owner replies only), `create_reminder`, `create_job`, `list_jobs`, `cancel_job`, and `play_clip` (the media service on `var/run/media.sock`; on a phone reply the clip plays, then Neith asks "Beğendin mi?" and your `1`/`2` becomes a private taste). At most `[tools] max_rounds` rounds and `wall_s` seconds, then one final answer or the deterministic fallback. Each call is a `tool_call` audit row (tool, round, argument hash, outcome, duration), never its text. Details: [ADR 015](docs/decisions/015-tool-loop-and-core-tools.md).
+
+```sh
+docker compose exec -T neith machinectl tools                                   # configuration and offered tools per context
+docker compose exec -T neith machinectl tools call web_search '{"q":"beşiktaş maç programı"}'   # one tool, result to your terminal only
 ```
 
 Calls use the atmosphere profile `[telephony] atmosphere` (`none`, `line`, `old-line`, `ominous`; default `line`) unless a speech driver sets its own `atmosphere`; `engine` picks the text-to-speech engine the telephony service tries first.
@@ -225,6 +233,7 @@ docker compose exec -T neith machinectl replay ce011e12-3fe1-46a2-9684-2fbc72684
 - `drivers/speech/` and `transports/telephony/`: call payloads, the telephony service client and its inbox (M4, [ADR 010](docs/decisions/010-call-channel.md), [ADR 014](docs/decisions/014-inbound-phone-disposition-dice.md)).
 - `core/src/inbound.rs`, `core/src/stt.rs`: phone recordings, the speech-to-text connector, disposition and dice (ADR 014).
 - `core/src/jobs.rs`, `core/src/proactive.rs`: jobs and reminders (cron, leads, missed/late), the proactive heartbeat check (ADR 016).
+- `core/src/tools/`: the tool loop and the model's tools (search, fetch, weather, memory, reminders/jobs through the `JobStore` seam, clips and interactive call segments; [ADR 015](docs/decisions/015-tool-loop-and-core-tools.md)).
 - `transports/file/`: simulator; atomic file artifacts and acknowledgement sidecars.
 - `config/instruments.example.toml`: instrument configuration; copy to `config/instruments.toml`. Without it, the simulator is the only instrument. `machinectl instruments` shows the active set ([ADR 003](docs/decisions/003-instrument-model.md)).
 - `patterns/manual-observation/`: one meaningful, manually triggered example.

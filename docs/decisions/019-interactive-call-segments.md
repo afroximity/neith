@@ -10,7 +10,7 @@ Neith should be able to call, say something, play 30 s of a song, ask "Beğendin
 
 ### Request and response (interface 5)
 
-- The call request takes optional `"segments"` instead of `"text"` (both → `invalid` `text_and_segments`). Segments, 1 to 16, each an object with exactly one key:
+- The call request takes optional `"segments"` instead of `"text"` (when both are sent, `segments` win and `text` is ignored; the core sends both, ADR 015). Segments, 1 to 16, each an object with exactly one key:
   - `{"tts": "..."}`: spoken with the request's `preset`/`engine` through the usual TTS chain (all tts segments together ≤ 2000 characters, each cleaned to one line).
   - `{"audio": "clips/<file>.wav"}`: a file under the media root's `clips/` folder, name `[A-Za-z0-9][A-Za-z0-9._-]{0,127}.wav`, no sub-folders; the resolved real path must lie directly in `clips/` (symlinks out are refused).
   - `{"pause_ms": n}`: 100..10000 ms of line.
