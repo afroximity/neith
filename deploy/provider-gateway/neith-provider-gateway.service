@@ -1,7 +1,7 @@
 # User unit (systemctl --user). Not installed automatically; see README.md in this directory.
 # Adjust NEITH_REPO if the checkout is not at ~/neith.
 [Unit]
-Description=Neith provider gateway (claude -p over a Unix socket)
+Description=Neith provider gateway for the claude-code connector (model CLI over a Unix socket)
 After=default.target
 
 [Service]

@@ -38,6 +38,12 @@ def make_config(tmp, **overrides):
     return argparse.Namespace(**values)
 
 
+SCHEMA = {"type": "object",
+          "properties": {"channel": {"type": "string", "enum": ["receipt-1", "none"]},
+                         "text": {"type": "string"}},
+          "required": ["channel", "text"], "additionalProperties": False}
+
+
 def request(prompt="ok merhaba", **overrides):
     req = {"id": "req-1", "persona": "neith", "prompt": prompt, "max_chars": 200,
            "timeout_ms": 10_000}
@@ -70,6 +76,21 @@ class ParseTests(unittest.TestCase):
         with self.assertRaises(gw.BadRequest):
             gw.parse_request(b"{not json")
 
+    def test_schema_is_optional_and_checked(self):
+        self.assertEqual(self.parse(request(schema=SCHEMA))["schema"], SCHEMA)
+        for bad in ({"type": "string"}, "object", [SCHEMA],
+                    {"type": "object", "description": "x" * gw.MAX_SCHEMA_BYTES}):
+            with self.assertRaises(gw.BadRequest) as ctx:
+                self.parse(request(schema=bad))
+            self.assertEqual(str(ctx.exception), "bad_schema")
+
+    def test_parse_json_text(self):
+        self.assertEqual(gw.parse_json_text('{"a": 1}'), {"a": 1})
+        self.assertEqual(gw.parse_json_text('x\n```json\n{"a": 1}\n```'), {"a": 1})
+        self.assertEqual(gw.parse_json_text('<think>{b}</think> sonuç {"a": 1}.'), {"a": 1})
+        self.assertIsNone(gw.parse_json_text("[1]"))
+        self.assertIsNone(gw.parse_json_text("yok"))
+
     def test_unknown_persona(self):
         with self.assertRaises(gw.BadRequest):
             gw.load_persona(PERSONA_DIR, "missing")
@@ -92,6 +113,12 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--tools") + 1], "")
         self.assertEqual(cmd[cmd.index("--append-system-prompt") + 1], "PERSONA")
         self.assertEqual(cmd[cmd.index("--model") + 1], "sonnet")
+        self.assertNotIn("--json-schema", cmd)
+
+    def test_schema_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd = gw.build_command(make_config(tmp), "PERSONA", SCHEMA)
+        self.assertEqual(json.loads(cmd[cmd.index("--json-schema") + 1]), SCHEMA)
 
     def test_resolve_claude_from_path(self):
         old = os.environ.get("PATH", "")
@@ -111,8 +138,8 @@ class RunTests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_mode(self, prompt, timeout_s=10.0, max_chars=200, config=None):
-        req = request(prompt=prompt, max_chars=max_chars)
+    def run_mode(self, prompt, timeout_s=10.0, max_chars=200, config=None, **extra):
+        req = request(prompt=prompt, max_chars=max_chars, **extra)
         return gw.run_claude(config or self.config, req, self.persona,
                              time.monotonic() + timeout_s)
 
@@ -163,6 +190,21 @@ class RunTests(unittest.TestCase):
             self.assertIsNotNone(usage, mode)
         _, _, usage, _ = self.run_mode("limit")
         self.assertEqual(usage["output_tokens"], 12)
+
+    def test_structured_output(self):
+        ok, value, usage, error = self.run_mode("json", schema=SCHEMA)
+        self.assertTrue(ok, error)
+        self.assertEqual(value, {"channel": "none", "text": "Sessizlik."})
+        self.assertEqual(usage["output_tokens"], 12)
+        argv = self.invocation()["argv"]
+        self.assertEqual(json.loads(argv[argv.index("--json-schema") + 1]), SCHEMA)
+        ok, value, _, _ = self.run_mode("jsontext", schema=SCHEMA)
+        self.assertTrue(ok)
+        self.assertEqual(value, {"channel": "receipt-1", "text": "Duydum."})
+        ok, value, usage, error = self.run_mode("jsonbad", schema=SCHEMA)
+        self.assertEqual((ok, value, error), (False, None, "protocol"))
+        self.assertIsNotNone(usage)
+        self.assertEqual(self.run_mode("limit", schema=SCHEMA)[3], "limit")
 
     def test_missing_binary_is_unavailable(self):
         config = make_config(self.tmp, claude=os.path.join(self.tmp, "nope"))
@@ -244,6 +286,19 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn("SENTINEL", logs)
         self.assertNotIn("Ekim", logs)
         self.assertNotIn("Türkçe", logs)  # persona text
+
+    def test_schema_round_trip_without_content_in_logs(self):
+        resp = self.ask(prompt="json SENTINEL-PROMPT-9c1", id="js-1", schema=SCHEMA)
+        self.assertTrue(resp["ok"], resp)
+        self.assertIsNone(resp["text"])
+        self.assertEqual(resp["json"], {"channel": "none", "text": "Sessizlik."})
+        text = self.ask(prompt="ok", id="tx-1")
+        self.assertIsNone(text["json"])
+        logs = self.stderr.getvalue()
+        self.assertIn('"output": "json"', logs)
+        self.assertNotIn("SENTINEL", logs)
+        self.assertNotIn("Sessizlik", logs)
+        self.assertEqual(self.ask(schema={"type": "array"})["error"], "bad_request")
 
     def test_bad_requests(self):
         self.assertEqual(self.send(b"{not json\n")["error"], "bad_request")

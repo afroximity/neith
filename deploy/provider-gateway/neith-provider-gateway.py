@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Neith provider gateway: runs the unmodified `claude -p` under the owner's login and serves
-it to the Neith container over a Unix socket (ADR 007).
+"""Neith provider gateway for the `claude-code` connector: runs an unmodified model CLI
+(`claude -p`) under the owner's own login and serves it to the Neith container over a Unix
+socket (ADR 007, ADR 013). It is one connector among several; the core does not know which one
+is configured.
 
 Protocol: one newline-delimited JSON request per connection,
-  {"id", "persona", "prompt", "max_chars", "timeout_ms"}
+  {"id", "persona", "prompt", "max_chars", "timeout_ms", ["schema"]}
 answered by one newline-delimited JSON response,
-  {"id", "ok", "text", "usage": {"model", "input_tokens", "output_tokens", "cost_usd",
+  {"id", "ok", "text", "json", "usage": {"model", "input_tokens", "output_tokens", "cost_usd",
    "duration_ms"}, "error"}.
+With `schema` (a JSON Schema object) the CLI is asked for structured output (`--json-schema`)
+and the object is returned in `json` (`text` is null); the Rust client validates it.
 
 Rules: Python 3 standard library only. Never reads, copies or logs credentials (the `claude`
 binary handles its own login); never logs prompt or response text, only ids, durations, token
@@ -38,6 +42,7 @@ MAX_RESPONSE_BYTES = 64 * 1024
 MAX_PROMPT_CHARS = 32 * 1024
 MAX_CHARS_LIMIT = 4000
 MAX_PERSONA_BYTES = 16 * 1024
+MAX_SCHEMA_BYTES = 16 * 1024
 MAX_CLI_OUTPUT_BYTES = 1024 * 1024
 MIN_TIMEOUT_MS = 1000
 MAX_TIMEOUT_MS = 300_000
@@ -47,6 +52,7 @@ KILL_GRACE_S = 2.0
 IDENT = re.compile(r"^[a-z0-9._-]{1,64}$")
 REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 REQUEST_KEYS = {"id", "persona", "prompt", "max_chars", "timeout_ms"}
+OPTIONAL_KEYS = {"schema"}
 
 # Environment passed to `claude`: enough to find the owner's login and run, nothing else.
 PASS_ENV = (
@@ -89,7 +95,7 @@ def parse_request(raw):
         req = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         raise BadRequest("malformed_request") from None
-    if not isinstance(req, dict) or set(req) != REQUEST_KEYS:
+    if not isinstance(req, dict) or not REQUEST_KEYS <= set(req) <= REQUEST_KEYS | OPTIONAL_KEYS:
         raise BadRequest("bad_fields")
     if not isinstance(req["id"], str) or not REQUEST_ID.match(req["id"]):
         raise BadRequest("bad_id")
@@ -103,6 +109,11 @@ def parse_request(raw):
         value = req[key]
         if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
             raise BadRequest("bad_" + key)
+    if "schema" in req:
+        schema = req["schema"]
+        if not isinstance(schema, dict) or schema.get("type") not in ("object", ["object"]) \
+                or len(json.dumps(schema)) > MAX_SCHEMA_BYTES:
+            raise BadRequest("bad_schema")
     return req
 
 
@@ -118,7 +129,7 @@ def load_persona(persona_dir, name):
     return data.decode("utf-8")
 
 
-def build_command(config, persona_text):
+def build_command(config, persona_text, schema=None):
     """The `claude` invocation. No `--bare`: it would ignore the subscription login.
     Isolation from the owner's hooks, MCP servers, plugins and CLAUDE.md comes from
     `--safe-mode`, no tools, strict (empty) MCP config, no slash commands, an empty dedicated
@@ -138,6 +149,8 @@ def build_command(config, persona_text):
         cmd += ["--model", config.model]
     if config.effort:
         cmd += ["--effort", config.effort]
+    if schema is not None:
+        cmd += ["--json-schema", json.dumps(schema, ensure_ascii=False, separators=(",", ":"))]
     return cmd
 
 
@@ -191,15 +204,51 @@ def classify_error(data):
     return "error"
 
 
+def parse_json_text(text):
+    """One JSON object from model text: the whole text, a fenced block, or the span from the
+    first `{` to the last `}`. Mirrors `neith_providers::schema::parse_json_text`."""
+    text = text.strip()
+    if text.startswith("<think>") and "</think>" in text:
+        text = text.split("</think>", 1)[1].strip()
+    candidates = [text]
+    if "```" in text:
+        body = text.split("```", 1)[1]
+        if "\n" in body:
+            candidates.append(body.split("\n", 1)[1].split("```", 1)[0])
+    first, last = text.find("{"), text.rfind("}")
+    if 0 <= first < last:
+        candidates.append(text[first:last + 1])
+    for candidate in candidates:
+        try:
+            value = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return None
+
+
+def extract_json(data):
+    """The structured answer of a CLI result: `structured_output` when the CLI enforced the
+    schema, else the result text parsed as JSON. None when there is no object."""
+    value = data.get("structured_output")
+    if isinstance(value, dict):
+        return value
+    result = data.get("result")
+    return parse_json_text(result) if isinstance(result, str) else None
+
+
 def run_claude(config, req, persona_text, deadline):
-    """Runs one CLI call; returns (ok, text, usage, error)."""
+    """Runs one CLI call; returns (ok, text, usage, error) for a text request and
+    (ok, json_object, usage, error) for a schema request."""
     timeout = deadline - time.monotonic()
     if timeout <= 0:
         return False, None, None, "timeout"
+    schema = req.get("schema")
     start = time.monotonic()
     try:
         proc = subprocess.Popen(
-            build_command(config, persona_text),
+            build_command(config, persona_text, schema),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             cwd=config.workdir, env=build_env(config), start_new_session=True,
         )
@@ -225,6 +274,11 @@ def run_claude(config, req, persona_text, deadline):
     usage = extract_usage(data, duration)
     if data.get("is_error") or data.get("subtype") != "success" or proc.returncode != 0:
         return False, None, usage, classify_error(data)
+    if schema is not None:
+        value = extract_json(data)
+        if value is None:
+            return False, None, usage, "protocol"
+        return True, value, usage, None
     result = data.get("result")
     text = sanitize_text(result, req["max_chars"]) if isinstance(result, str) else ""
     if not text:
@@ -257,8 +311,8 @@ def kill_group(proc):
 def encode_response(resp):
     line = json.dumps(resp, ensure_ascii=False).encode("utf-8") + b"\n"
     if len(line) > MAX_RESPONSE_BYTES:
-        resp = {"id": resp.get("id"), "ok": False, "text": None, "usage": resp.get("usage"),
-                "error": "protocol"}
+        resp = {"id": resp.get("id"), "ok": False, "text": None, "json": None,
+                "usage": resp.get("usage"), "error": "protocol"}
         line = json.dumps(resp, ensure_ascii=False).encode("utf-8") + b"\n"
     return line
 
@@ -283,23 +337,27 @@ class Handler(socketserver.StreamRequestHandler):
             persona_text = load_persona(gateway.config.persona_dir, req["persona"])
         except BadRequest as err:
             log(action="rejected", id=req_id, reason=str(err))
-            self.reply({"id": req_id, "ok": False, "text": None, "usage": None,
+            self.reply({"id": req_id, "ok": False, "text": None, "json": None, "usage": None,
                         "error": "bad_request"})
             return
         deadline = received + req["timeout_ms"] / 1000.0
         if not gateway.run_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
             log(action="call", id=req_id, outcome="busy", duration_ms=0)
-            self.reply({"id": req_id, "ok": False, "text": None, "usage": None, "error": "busy"})
+            self.reply({"id": req_id, "ok": False, "text": None, "json": None, "usage": None,
+                        "error": "busy"})
             return
         try:
-            ok, text, usage, error = run_claude(gateway.config, req, persona_text, deadline)
+            ok, answer, usage, error = run_claude(gateway.config, req, persona_text, deadline)
         finally:
             gateway.run_lock.release()
         usage = usage or empty_usage(0)
+        structured = "schema" in req
         log(action="call", id=req_id, outcome="ok" if ok else error, model=usage["model"],
-            duration_ms=usage["duration_ms"], input_tokens=usage["input_tokens"],
-            output_tokens=usage["output_tokens"], cost_usd=usage["cost_usd"])
-        self.reply({"id": req_id, "ok": ok, "text": text, "usage": usage, "error": error})
+            output="json" if structured else "text", duration_ms=usage["duration_ms"],
+            input_tokens=usage["input_tokens"], output_tokens=usage["output_tokens"],
+            cost_usd=usage["cost_usd"])
+        self.reply({"id": req_id, "ok": ok, "text": None if structured else answer,
+                    "json": answer if structured else None, "usage": usage, "error": error})
 
     def reply(self, resp):
         try:
@@ -378,6 +436,9 @@ def ask(args):
     unless --show-text."""
     req = {"id": str(uuid.uuid4()), "persona": args.persona, "prompt": args.prompt,
            "max_chars": args.max_chars, "timeout_ms": args.timeout_ms}
+    if args.schema_file:
+        with open(args.schema_file, encoding="utf-8") as f:
+            req["schema"] = json.load(f)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(args.timeout_ms / 1000.0 + 5)
         sock.connect(args.socket)
@@ -390,10 +451,13 @@ def ask(args):
             buf += chunk
     resp = json.loads(buf.decode("utf-8"))
     summary = {"ok": resp.get("ok"), "error": resp.get("error"), "usage": resp.get("usage"),
-               "text_chars": len(resp.get("text") or "")}
+               "text_chars": len(resp.get("text") or ""),
+               "json_keys": sorted(resp["json"]) if isinstance(resp.get("json"), dict) else None}
     print(json.dumps(summary, ensure_ascii=False))
     if args.show_text and resp.get("text"):
         print(resp["text"])
+    if args.show_text and resp.get("json") is not None:
+        print(json.dumps(resp["json"], ensure_ascii=False))
     return 0 if resp.get("ok") else 1
 
 
@@ -405,7 +469,7 @@ def main(argv=None):
     s.add_argument("--socket-mode", choices=("0600", "0660"), default="0600")
     s.add_argument("--persona-dir", required=True)
     s.add_argument("--workdir", required=True, help="empty dedicated working directory")
-    s.add_argument("--claude", default=None, help="path to the claude binary")
+    s.add_argument("--claude", default=None, help="path to the CLI binary (claude)")
     s.add_argument("--config-dir", default=None,
                    help="dedicated CLAUDE_CONFIG_DIR profile (log in once with "
                         "CLAUDE_CONFIG_DIR=... claude auth login)")
@@ -417,6 +481,8 @@ def main(argv=None):
     a.add_argument("--persona", default="neith")
     a.add_argument("--max-chars", type=int, default=200)
     a.add_argument("--timeout-ms", type=int, default=60_000)
+    a.add_argument("--schema-file", default=None,
+                   help="JSON Schema file: ask for structured output")
     a.add_argument("--show-text", action="store_true")
     args = parser.parse_args(argv)
     if args.command == "ask":

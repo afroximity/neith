@@ -1,12 +1,14 @@
-//! Client of the host-side provider gateway (`deploy/provider-gateway/`).
+//! `claude-code` connector: client of the host-side CLI gateway (`deploy/provider-gateway/`).
 //!
 //! Protocol: one newline-delimited JSON request and one newline-delimited JSON response per
-//! connection over a Unix socket. The gateway runs the unmodified `claude -p` under the owner's
-//! login; this side never sees credentials, only the socket.
+//! connection over a Unix socket. The gateway runs an unmodified model CLI under the owner's
+//! own login; this side never sees credentials, only the socket. The socket protocol itself is
+//! CLI-independent, so another CLI gateway can serve the same client.
 
+use crate::schema::{finish_json, parse_json_text};
 use crate::{
-    is_identifier, sanitize_text, ComposeRequest, Composed, ErrorKind, Provider, ProviderError,
-    Usage, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    is_identifier, sanitize_text, user_prompt, ComposeRequest, Composed, ErrorKind, Provider,
+    ProviderError, Usage, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{ErrorKind as IoKind, Read, Write};
@@ -23,7 +25,7 @@ const MIN_GATEWAY_TIMEOUT: Duration = Duration::from_secs(1);
 /// Gateway-side upper bound on `timeout_ms`.
 const MAX_GATEWAY_TIMEOUT_MS: u64 = 300_000;
 
-/// Request line sent to the gateway.
+/// Request line sent to the gateway. `schema` is present only for JSON output (ADR 013).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayRequest {
@@ -32,6 +34,8 @@ pub struct GatewayRequest {
     pub prompt: String,
     pub max_chars: usize,
     pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<serde_json::Value>,
 }
 
 /// Usage block of a gateway response.
@@ -46,13 +50,16 @@ pub struct GatewayUsage {
 }
 
 /// Response line from the gateway. `error` is a short code such as `timeout`, `limit`,
-/// `unavailable`, `busy`, `bad_request`, `error`.
+/// `unavailable`, `busy`, `bad_request`, `error`. For a schema request the object is in
+/// `json` (the client also accepts it as JSON text in `text`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GatewayResponse {
     pub id: String,
     pub ok: bool,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub json: Option<serde_json::Value>,
     #[serde(default)]
     pub usage: Option<GatewayUsage>,
     #[serde(default)]
@@ -72,13 +79,10 @@ impl ClaudeCode {
         }
     }
 
-    /// The user prompt for a request; the persona is applied by the gateway as a system prompt.
+    /// The user prompt for a request ([`user_prompt`]); the persona is applied by the gateway
+    /// as a system prompt.
     pub fn prompt(req: &ComposeRequest) -> String {
-        let facts = serde_json::to_string_pretty(&req.facts).unwrap_or_else(|_| "null".to_owned());
-        format!(
-            "Davranış: {}\nSınır: en fazla {} karakter, düz metin, markdown yok.\nBilgiler (JSON):\n{facts}\n",
-            req.behaviour, req.max_chars
-        )
+        user_prompt(req)
     }
 
     fn exchange(&self, line: &[u8], deadline: Instant) -> Result<Vec<u8>, ProviderError> {
@@ -177,6 +181,7 @@ impl Provider for ClaudeCode {
             prompt: Self::prompt(req),
             max_chars: req.max_chars,
             timeout_ms: (gateway_timeout.as_millis() as u64).min(MAX_GATEWAY_TIMEOUT_MS),
+            schema: req.json_schema().cloned(),
         };
         let mut line = serde_json::to_vec(&request)
             .map_err(|_| ProviderError::new(ErrorKind::Protocol, "encode"))?;
@@ -220,11 +225,26 @@ impl Provider for ClaudeCode {
             usage.outcome = kind.as_str().to_owned();
             return Err(ProviderError::new(kind, code).with_usage(usage));
         }
+        if let Some(schema) = req.json_schema() {
+            let value = match response.json {
+                Some(value) if value.is_object() => Some(value),
+                _ => response.text.as_deref().and_then(parse_json_text),
+            };
+            let Some(value) = value else {
+                usage.outcome = "protocol".to_owned();
+                return Err(ProviderError::new(ErrorKind::Protocol, "no_json").with_usage(usage));
+            };
+            return finish_json(req, schema, value, usage);
+        }
         let text = sanitize_text(response.text.as_deref().unwrap_or(""), req.max_chars);
         if text.is_empty() {
             usage.outcome = "protocol".to_owned();
             return Err(ProviderError::new(ErrorKind::Protocol, "empty_text").with_usage(usage));
         }
-        Ok(Composed { text, usage })
+        Ok(Composed {
+            text,
+            json: None,
+            usage,
+        })
     }
 }

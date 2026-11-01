@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fake `claude` for gateway tests. The mode is the first word of the prompt on stdin:
-ok, long, error, limit, login, sleep, garbage, crash. It records argv and environment
+ok, long, error, limit, login, sleep, json, jsontext, jsonbad, garbage, crash. It records argv and environment
 variable names (not values) in its working directory as invocation.json."""
 import json
 import os
@@ -48,6 +48,16 @@ elif mode == "sleepchild":
     with open("child.pid", "w", encoding="utf-8") as f:
         f.write(str(child.pid))
     time.sleep(30)
+elif mode == "json":
+    # Schema enforced by the CLI: the object arrives in `structured_output`.
+    out = {"type": "result", "subtype": "success", "is_error": False, "duration_ms": 900,
+           "result": "", "structured_output": {"channel": "none", "text": "Sessizlik."},
+           "total_cost_usd": 0.001, "usage": usage, "modelUsage": model_usage}
+    print(json.dumps(out))
+elif mode == "jsontext":
+    result('Tamam.\n```json\n{"channel": "receipt-1", "text": "Duydum."}\n```')
+elif mode == "jsonbad":
+    result("Bunu yapamam.")
 elif mode == "garbage":
     print("this is not json")
 elif mode == "crash":

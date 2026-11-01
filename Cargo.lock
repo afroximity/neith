@@ -550,6 +550,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "ureq",
  "uuid",
 ]
 

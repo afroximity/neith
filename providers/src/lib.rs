@@ -1,20 +1,27 @@
-//! Provider connectors: the "brain" behind Neith's wording (ADR 007).
+//! Provider connectors: "the model" behind Neith's wording (ADR 007, ADR 013).
 //!
 //! A behaviour decides *when* to speak; a [`Provider`] only phrases *what* is said, from a
-//! persona, a behaviour name and a small JSON object of facts. Every call yields a [`Usage`]
-//! record, including failed calls, which [`with_fallback`] turns into deterministic fallback
-//! text so the core never blocks on a provider.
+//! persona, a behaviour name and a small JSON object of facts, either as plain text
+//! ([`Output::Text`]) or as a JSON object matching a schema ([`Output::Json`]). Every call
+//! yields a [`Usage`] record, including failed calls, which [`with_fallback`] turns into
+//! deterministic fallback text so the core never blocks on a provider. The core never depends
+//! on which connector is configured.
 //!
-//! Connectors: [`Disabled`] (always unavailable), [`Fake`] (deterministic, for tests and the
-//! simulator) and [`ClaudeCode`] (client of the host-side gateway in
-//! `deploy/provider-gateway/`, which runs the unmodified `claude -p` under the owner's login).
-//! Nothing here reads credentials, and no message text is ever logged.
+//! Connectors, chosen by name in configuration: [`Disabled`] (always unavailable), [`Fake`]
+//! (deterministic, for tests and the simulator), [`ClaudeCode`] (`claude-code`, client of the
+//! host-side CLI gateway in `deploy/provider-gateway/`) and [`OpenAiCompatible`]
+//! (`openai-compatible`, any HTTP endpoint implementing the chat-completions API shape: hosted
+//! APIs, routers, or a local server). Nothing here logs credentials or message text.
 
 mod claude_code;
 mod fake;
+mod openai_compatible;
+pub mod schema;
 
 pub use claude_code::{ClaudeCode, GatewayRequest, GatewayResponse, GatewayUsage};
 pub use fake::Fake;
+pub use openai_compatible::{OpenAiCompatible, OpenAiCompatibleConfig, ResponseFormat};
+pub use schema::disposition_schema;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -50,6 +57,19 @@ pub struct ComposeRequest {
     pub max_chars: usize,
     /// Absolute deadline; a connector returns `Timeout` rather than exceed it.
     pub deadline: Instant,
+    /// Plain text (default) or a JSON object matching a schema.
+    pub output: Output,
+}
+
+/// What shape the provider returns.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Output {
+    /// Plain printable text in [`Composed::text`].
+    #[default]
+    Text,
+    /// A JSON object in [`Composed::json`], validated against `schema` (an object schema; see
+    /// [`schema`] for the checked subset) before it is returned.
+    Json { schema: serde_json::Value },
 }
 
 impl ComposeRequest {
@@ -66,6 +86,21 @@ impl ComposeRequest {
             facts,
             max_chars,
             deadline: Instant::now() + timeout,
+            output: Output::Text,
+        }
+    }
+
+    /// Same request, asking for a JSON object matching `schema`.
+    pub fn with_json_schema(mut self, schema: serde_json::Value) -> Self {
+        self.output = Output::Json { schema };
+        self
+    }
+
+    /// The schema when JSON output is requested.
+    pub fn json_schema(&self) -> Option<&serde_json::Value> {
+        match &self.output {
+            Output::Text => None,
+            Output::Json { schema } => Some(schema),
         }
     }
 
@@ -80,6 +115,9 @@ impl ComposeRequest {
         if self.max_chars == 0 || self.max_chars > MAX_CHARS_LIMIT {
             return Err(ProviderError::new(ErrorKind::Protocol, "invalid_max_chars"));
         }
+        if let Some(schema) = self.json_schema() {
+            schema::check_schema(schema)?;
+        }
         Ok(())
     }
 }
@@ -87,22 +125,28 @@ impl ComposeRequest {
 /// Text produced by a provider (or by the fallback) plus its trace.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Composed {
+    /// For [`Output::Text`] the text; for [`Output::Json`] the object's top-level `text` string
+    /// (sanitized and bounded like any text), or empty when the schema has none.
     pub text: String,
+    /// For [`Output::Json`] the validated object; `None` for text output and for every
+    /// fallback, so a caller asking for JSON detects the fallback by `json.is_none()`.
+    #[serde(default)]
+    pub json: Option<serde_json::Value>,
     pub usage: Usage,
 }
 
 /// One provider call as traced in `provider_calls` (vision 3.10). Holds no message content.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
-    /// `disabled`, `fake`, `claude-code`, ...
+    /// `disabled`, `fake`, `claude-code`, `openai-compatible`, ...
     pub connector: String,
     /// Model reported by the connector, if any.
     pub model: Option<String>,
     /// Input tokens including cache reads and cache writes.
     pub input_tokens: u64,
     pub output_tokens: u64,
-    /// Cost reported by the connector (for `claude -p`: `total_cost_usd`, an API-price
-    /// equivalent; the subscription is not billed per call).
+    /// Cost reported by the connector, if it reports one. Subscription connectors report an
+    /// API-price equivalent that is not billed per call; local servers report none.
     pub cost_usd: Option<f64>,
     pub duration_ms: u64,
     /// `ok` or `fallback_<reason>` (`unavailable`, `timeout`, `limit`, `error`, `protocol`).
@@ -128,7 +172,7 @@ impl Usage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
-    /// Connector disabled, gateway not running, CLI missing or not logged in.
+    /// Connector disabled, gateway or endpoint not reachable, not logged in, missing key.
     Unavailable,
     /// Deadline reached (client side or gateway side).
     Timeout,
@@ -206,18 +250,56 @@ impl Provider for Disabled {
     }
 }
 
-/// Builds a connector from its configured name (`NEITH_PROVIDER`).
+/// Builds a connector from its configured name (`NEITH_PROVIDER`). Connectors that need more
+/// configuration than a socket (`openai-compatible`) are built with [`build_connector`].
 pub fn build(name: &str, socket: &Path) -> Result<Box<dyn Provider>, String> {
+    build_connector(name, socket, None)
+}
+
+/// Builds a connector from its configured name. `http` carries the `[provider]` settings of
+/// the `openai-compatible` connector (`base_url`, `model`, `api_key_env`, ...); it is ignored
+/// by the other connectors and required by that one.
+pub fn build_connector(
+    name: &str,
+    socket: &Path,
+    http: Option<&OpenAiCompatibleConfig>,
+) -> Result<Box<dyn Provider>, String> {
     match name {
         "disabled" => Ok(Box::new(Disabled)),
         "fake" => Ok(Box::new(Fake::new())),
         "claude-code" => Ok(Box::new(ClaudeCode::new(socket))),
+        "openai-compatible" => match http {
+            Some(config) => Ok(Box::new(OpenAiCompatible::new(config.clone())?)),
+            None => Err("openai-compatible needs [provider] base_url and model".to_owned()),
+        },
         _ => Err(format!("unknown provider connector: {name}")),
     }
 }
 
+/// The user prompt for a request, shared by the model connectors (the persona is the system
+/// prompt). For JSON output it embeds the schema, so connectors that cannot enforce a schema
+/// still instruct it; the crate validates the answer either way.
+pub fn user_prompt(req: &ComposeRequest) -> String {
+    let facts = serde_json::to_string_pretty(&req.facts).unwrap_or_else(|_| "null".to_owned());
+    match req.json_schema() {
+        None => format!(
+            "Davranış: {}\nSınır: en fazla {} karakter, düz metin, markdown yok.\nBilgiler (JSON):\n{facts}\n",
+            req.behaviour, req.max_chars
+        ),
+        Some(schema) => {
+            let schema = serde_json::to_string(schema).unwrap_or_else(|_| "{}".to_owned());
+            format!(
+                "Davranış: {}\nÇıktı: yalnızca aşağıdaki JSON şemasına uyan tek bir JSON nesnesi; markdown, kod bloğu veya açıklama yok. \"text\" alanı en fazla {} karakter, düz metin.\nŞema:\n{schema}\nBilgiler (JSON):\n{facts}\n",
+                req.behaviour, req.max_chars
+            )
+        }
+    }
+}
+
 /// Calls `provider`; on any error returns `fallback_text` (sanitized and bounded) with outcome
-/// `fallback_<reason>`. Never fails, so a behaviour always has something deterministic to say.
+/// `fallback_<reason>` and `json: None`. Never fails, so a behaviour always has something
+/// deterministic to say; a JSON caller builds its own deterministic object when `json` is
+/// `None`.
 pub fn with_fallback(
     provider: &dyn Provider,
     req: &ComposeRequest,
@@ -239,6 +321,7 @@ pub fn with_fallback(
             let max_chars = req.max_chars.clamp(1, MAX_CHARS_LIMIT);
             Composed {
                 text: sanitize_text(fallback_text, max_chars),
+                json: None,
                 usage,
             }
         }
@@ -362,6 +445,35 @@ mod tests {
         assert_eq!(build("fake", socket).unwrap().name(), "fake");
         assert_eq!(build("claude-code", socket).unwrap().name(), "claude-code");
         assert!(build("openai", socket).is_err());
+        assert!(build("openai-compatible", socket).is_err());
+        let http = OpenAiCompatibleConfig::new("http://127.0.0.1:11434/v1", "qwen3:8b");
+        let built = build_connector("openai-compatible", socket, Some(&http)).unwrap();
+        assert_eq!(built.name(), "openai-compatible");
+    }
+
+    #[test]
+    fn json_request_validates_schema_and_prompt_embeds_it() {
+        let req = ComposeRequest::new("phone_reply", json!({"k": 1}), 120, DEFAULT_TIMEOUT)
+            .with_json_schema(disposition_schema(&["receipt-1"]));
+        assert!(req.validate().is_ok());
+        let prompt = user_prompt(&req);
+        assert!(prompt.contains("\"receipt-1\""));
+        assert!(prompt.contains("120 karakter"));
+        let bad = ComposeRequest::new("x", json!({}), 10, DEFAULT_TIMEOUT)
+            .with_json_schema(json!({"type": "string"}));
+        assert_eq!(bad.validate().unwrap_err().detail, "invalid_schema");
+        let out = with_fallback(&Fake::new(), &bad, "fb");
+        assert_eq!((out.text.as_str(), out.json), ("fb", None));
+    }
+
+    #[test]
+    fn json_fallback_has_no_object() {
+        let req = ComposeRequest::new("phone_reply", json!({}), 50, DEFAULT_TIMEOUT)
+            .with_json_schema(disposition_schema(&["receipt-1"]));
+        let out = with_fallback(&Disabled, &req, "Duydum.");
+        assert_eq!(out.text, "Duydum.");
+        assert_eq!(out.json, None);
+        assert_eq!(out.usage.outcome, "fallback_unavailable");
     }
 
     #[test]

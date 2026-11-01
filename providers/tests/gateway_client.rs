@@ -1,8 +1,8 @@
-//! `ClaudeCode` client against a fake gateway socket (no `claude`, no network).
+//! `ClaudeCode` client against a fake gateway socket (no CLI, no network).
 
 use neith_providers::{
-    with_fallback, ClaudeCode, ComposeRequest, ErrorKind, GatewayRequest, MemorySink, Provider,
-    UsageRecord, UsageSink, MAX_RESPONSE_BYTES,
+    disposition_schema, with_fallback, ClaudeCode, ComposeRequest, ErrorKind, GatewayRequest,
+    MemorySink, Provider, UsageRecord, UsageSink, MAX_RESPONSE_BYTES,
 };
 use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
@@ -232,4 +232,86 @@ fn empty_text_is_protocol_error() {
         .compose(&request(Duration::from_secs(10)))
         .unwrap_err();
     assert_eq!(err.detail, "empty_text");
+}
+
+fn json_request() -> ComposeRequest {
+    request(Duration::from_secs(10)).with_json_schema(disposition_schema(&["receipt-1"]))
+}
+
+fn disposition() -> serde_json::Value {
+    json!({"channel": "receipt-1", "delay": "soon", "register": "single_line",
+           "text": "Not alındı.", "hook": {"kind": "mention_later"}, "reason": "kısa not"})
+}
+
+#[test]
+fn schema_is_sent_and_json_answer_is_validated() {
+    let server = serve(|req, stream| {
+        respond(
+            stream,
+            json!({"id": req.id, "ok": true, "text": null, "json": disposition(),
+                   "usage": {"input_tokens": 5, "output_tokens": 9}, "error": null}),
+        );
+    });
+    let out = ClaudeCode::new(&server.socket)
+        .compose(&json_request())
+        .unwrap();
+    assert_eq!(out.json, Some(disposition()));
+    assert_eq!(out.text, "Not alındı.");
+    let sent = server.requests.recv().unwrap();
+    assert_eq!(sent.schema, Some(disposition_schema(&["receipt-1"])));
+    assert!(sent.prompt.contains("JSON şemasına"));
+}
+
+#[test]
+fn text_requests_send_no_schema_key() {
+    let req = request(Duration::from_secs(10));
+    let line = serde_json::to_string(&GatewayRequest {
+        id: "a".into(),
+        persona: "neith".into(),
+        prompt: ClaudeCode::prompt(&req),
+        max_chars: 40,
+        timeout_ms: 1000,
+        schema: None,
+    })
+    .unwrap();
+    assert!(!line.contains("schema"));
+}
+
+#[test]
+fn json_in_text_field_is_accepted() {
+    let server = serve(|req, stream| {
+        let text = format!("```json\n{}\n```", disposition());
+        respond(stream, json!({"id": req.id, "ok": true, "text": text}));
+    });
+    let out = ClaudeCode::new(&server.socket)
+        .compose(&json_request())
+        .unwrap();
+    assert_eq!(out.json, Some(disposition()));
+}
+
+#[test]
+fn invalid_json_answer_falls_back() {
+    let server = serve(|req, stream| {
+        let mut bad = disposition();
+        bad["delay"] = json!("never");
+        respond(
+            stream,
+            json!({"id": req.id, "ok": true, "json": bad, "usage": {"input_tokens": 5}}),
+        );
+    });
+    let out = with_fallback(&ClaudeCode::new(&server.socket), &json_request(), "Duydum.");
+    assert_eq!((out.text.as_str(), out.json), ("Duydum.", None));
+    assert_eq!(out.usage.outcome, "fallback_protocol");
+    assert_eq!(out.usage.input_tokens, 5);
+
+    let server = serve(|req, stream| {
+        respond(
+            stream,
+            json!({"id": req.id, "ok": true, "text": "düz metin"}),
+        );
+    });
+    let err = ClaudeCode::new(&server.socket)
+        .compose(&json_request())
+        .unwrap_err();
+    assert_eq!(err.detail, "no_json");
 }
