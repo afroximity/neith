@@ -1,6 +1,8 @@
 # M2-08 accelerated week: the roadmap's four M2 exit criteria under the owner
 # defaults (Europe/Istanbul, quiet hours 23:00-08:00, 3 autonomous prints per
-# day, 24 h novelty window, daily summary 08:30, pattern notice on).
+# day, 24 h novelty window, daily summary 08:30, pattern notice on, hourly
+# proactive check with a 6 h alert cooldown). Owner jobs (ADR 016) fire as
+# owner traffic; a rainy Thursday afternoon raises one proactive alert.
 #   machinectl simulate week scenarios/week_basic.yaml [--report <path>]
 # Runs against a throwaway database, the file simulator and the fake provider;
 # nothing reaches NEITH_DB or a printer. Times: "D<n> HH:MM" local, day 1 = start.
@@ -25,6 +27,8 @@ timeline:
     event: {message: "Salon penceresi açık kaldı."}
   - at: "D1 17:00"
     event: {message: "Çamaşır makinesi bitti."}
+  - at: "D1 20:00"
+    job: {title: "Çöpleri çıkar.", cron: "0 20 * * fri"}
   - at: "D1 23:30"
     owner_message: "Yarın sabah toplantı var, hatırlat."
   # Tuesday night: urgent passes, normal is suppressed; the deferred reply
@@ -37,6 +41,9 @@ timeline:
     event: {message: "MUTFAK  musluğu damlıyor."}
   - at: "D2 12:00"
     event: {message: "Posta kutusunda fatura var."}
+  # An owner reminder for Thursday 09:30 with a one-hour lead (two firings).
+  - at: "D2 21:00"
+    job: {title: "Diş hekimi randevusu.", at: "D4 09:30", lead: ["PT1H"]}
   # Wednesday: provider outage 06:00-12:00 (summary and a reply use the
   # fallback text), then the provider is back.
   - at: "D3 06:00"
@@ -53,7 +60,13 @@ timeline:
     event: {message: "Komşu zili çaldı."}
   - at: "D3 18:00"
     owner_message: "Akşam ne pişirsem?"
-  # Thursday: a repeat that runs into quiet hours; a late owner message.
+  # Thursday: rain from 13:00 to 18:00; the hourly proactive check sees it
+  # five times and alerts once (cooldown). Then a repeat that runs into quiet
+  # hours; a late owner message.
+  - at: "D4 13:00"
+    weather: rainy
+  - at: "D4 18:00"
+    weather: clear
   - at: "D4 22:30"
     repeat:
       event: {message: "Kapı zili çaldı."}

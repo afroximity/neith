@@ -20,7 +20,12 @@ pub const DEFAULT_TIMEZONE: &str = "Europe/Istanbul";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const CURRENT_FIELDS: &str =
-    "temperature_2m,apparent_temperature,weather_code,precipitation_probability";
+    "temperature_2m,apparent_temperature,weather_code,precipitation_probability,wind_speed_10m,wind_gusts_10m";
+/// Next hours for the proactive heartbeat check (ADR 016): rain, wind, heat, frost.
+const HOURLY_FIELDS: &str =
+    "temperature_2m,weather_code,precipitation_probability,wind_speed_10m,wind_gusts_10m";
+/// Hourly steps requested from the current hour on.
+pub const FORECAST_HOURS: u32 = 6;
 const DAILY_FIELDS: &str =
     "weather_code,temperature_2m_min,temperature_2m_max,precipitation_probability_max,sunrise,sunset";
 const LOCAL_TIME_FORMAT: &str = "%Y-%m-%dT%H:%M";
@@ -88,6 +93,25 @@ pub struct WeatherReading {
     /// True when this reading was served from cache after a failed refresh.
     #[serde(default)]
     pub stale: bool,
+    /// Current wind in km/h (absent in readings cached before schema 7).
+    #[serde(default)]
+    pub wind_speed_kmh: Option<f64>,
+    #[serde(default)]
+    pub wind_gusts_kmh: Option<f64>,
+    /// The next hours from the current one (local times), oldest first.
+    #[serde(default)]
+    pub hourly: Vec<HourlyForecast>,
+}
+
+/// One hourly forecast step; `time` is the local start of the hour.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HourlyForecast {
+    pub time: NaiveDateTime,
+    pub temperature_c: Option<f64>,
+    pub weather_code: Option<u8>,
+    pub precipitation_probability: Option<u8>,
+    pub wind_speed_kmh: Option<f64>,
+    pub wind_gusts_kmh: Option<f64>,
 }
 
 impl WeatherReading {
@@ -168,6 +192,49 @@ struct ForecastResponse {
     timezone: String,
     current: CurrentBlock,
     daily: DailyBlock,
+    #[serde(default)]
+    hourly: Option<HourlyBlock>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct HourlyBlock {
+    time: Vec<String>,
+    temperature_2m: Vec<Option<f64>>,
+    weather_code: Vec<Option<f64>>,
+    precipitation_probability: Vec<Option<f64>>,
+    wind_speed_10m: Vec<Option<f64>>,
+    wind_gusts_10m: Vec<Option<f64>>,
+}
+
+fn finite(value: Option<f64>) -> Option<f64> {
+    value.filter(|v| v.is_finite())
+}
+
+/// Hourly steps with a parsable time; a missing column leaves its values `None`.
+fn hourly_steps(block: Option<HourlyBlock>) -> Vec<HourlyForecast> {
+    let Some(b) = block else {
+        return Vec::new();
+    };
+    let at = |v: &[Option<f64>], i: usize| v.get(i).copied().flatten();
+    b.time
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            let time = NaiveDateTime::parse_from_str(t, LOCAL_TIME_FORMAT).ok()?;
+            Some(HourlyForecast {
+                time,
+                temperature_c: finite(at(&b.temperature_2m, i)),
+                weather_code: finite(at(&b.weather_code, i))
+                    .filter(|c| (0.0..=255.0).contains(c))
+                    .map(|c| c as u8),
+                precipitation_probability: percent(at(&b.precipitation_probability, i)),
+                wind_speed_kmh: finite(at(&b.wind_speed_10m, i)),
+                wind_gusts_kmh: finite(at(&b.wind_gusts_10m, i)),
+            })
+        })
+        .take(48)
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -177,6 +244,10 @@ struct CurrentBlock {
     apparent_temperature: f64,
     weather_code: u8,
     precipitation_probability: Option<f64>,
+    #[serde(default)]
+    wind_speed_10m: Option<f64>,
+    #[serde(default)]
+    wind_gusts_10m: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -244,6 +315,9 @@ pub fn parse_forecast(
         sunrise: local_time(&first(&daily.sunrise, "sunrise")?, "daily.sunrise")?,
         sunset: local_time(&first(&daily.sunset, "sunset")?, "daily.sunset")?,
         stale: false,
+        wind_speed_kmh: finite(current.wind_speed_10m),
+        wind_gusts_kmh: finite(current.wind_gusts_10m),
+        hourly: hourly_steps(response.hourly),
     })
 }
 
@@ -279,6 +353,8 @@ impl OpenMeteoClient {
             .query("longitude", &longitude)
             .query("current", CURRENT_FIELDS)
             .query("daily", DAILY_FIELDS)
+            .query("hourly", HOURLY_FIELDS)
+            .query("forecast_hours", &FORECAST_HOURS.to_string())
             .query("timezone", &self.config.timezone)
             .query("forecast_days", "1")
             .call()

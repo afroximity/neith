@@ -138,6 +138,41 @@ fn fixture_parses_into_reading() {
 }
 
 #[test]
+fn hourly_steps_and_wind_parse_and_old_readings_still_load() {
+    // The fixture predates the hourly block: no steps, no wind.
+    let reading = parse_forecast(FIXTURE, at(17, 5)).unwrap();
+    assert!(reading.hourly.is_empty());
+    assert_eq!(reading.wind_speed_kmh, None);
+    let mut body: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+    body["current"]["wind_speed_10m"] = serde_json::json!(31.4);
+    body["current"]["wind_gusts_10m"] = serde_json::json!(55.0);
+    body["hourly"] = serde_json::json!({
+        "time": ["2026-10-31T20:00", "2026-10-31T21:00", "bad"],
+        "temperature_2m": [13.5, null, 1.0],
+        "weather_code": [61, 95, 0],
+        "precipitation_probability": [65, 80, 0],
+        "wind_speed_10m": [20.0, 52.5, 0.0],
+        "wind_gusts_10m": [35.0]
+    });
+    let reading = parse_forecast(&body.to_string(), at(17, 5)).unwrap();
+    assert_eq!(reading.wind_speed_kmh, Some(31.4));
+    assert_eq!(reading.wind_gusts_kmh, Some(55.0));
+    assert_eq!(reading.hourly.len(), 2);
+    let h = &reading.hourly[1];
+    assert_eq!(h.time.format("%H:%M").to_string(), "21:00");
+    assert_eq!((h.temperature_c, h.weather_code), (None, Some(95)));
+    assert_eq!(h.precipitation_probability, Some(80));
+    assert_eq!((h.wind_speed_kmh, h.wind_gusts_kmh), (Some(52.5), None));
+    // A reading cached before these fields existed still deserializes.
+    let mut old = serde_json::to_value(&reading).unwrap();
+    for key in ["hourly", "wind_speed_kmh", "wind_gusts_kmh"] {
+        old.as_object_mut().unwrap().remove(key);
+    }
+    let old: WeatherReading = serde_json::from_value(old).unwrap();
+    assert!(old.hourly.is_empty() && old.wind_speed_kmh.is_none());
+}
+
+#[test]
 fn reading_round_trips_through_json() {
     let reading = cached_reading(at(17, 5));
     let json = serde_json::to_string(&reading).unwrap();
@@ -173,6 +208,9 @@ fn fetch_sends_expected_query_and_parses() {
         "weather_code",
         "temperature_2m_min",
         "sunrise",
+        "hourly=",
+        "wind_speed_10m",
+        "forecast_hours=6",
     ] {
         assert!(line.contains(expected), "missing {expected} in {line}");
     }

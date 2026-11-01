@@ -960,7 +960,6 @@ fn schema_five_database_migrates_to_six() {
             .unwrap(),
         SCHEMA_VERSION
     );
-    assert_eq!(SCHEMA_VERSION, 6);
     let cols: Vec<String> = db
         .prepare("SELECT name FROM pragma_table_info('recordings')")
         .unwrap()

@@ -20,6 +20,7 @@ fn run() -> Result<()> {
         println!("machinectl dashboard   (owner page on 0.0.0.0:8080; Compose publishes it on 127.0.0.1:8080 only)");
         println!("machinectl provider usage [--since <hours>] | memory [--kind <kind>] [N]");
         println!("machinectl call <instrument-id> \"<text>\" [--urgent] [--wait <seconds>]   (owner call; quiet hours allow --urgent only; output has no text)");
+        println!("machinectl jobs [list [all|active|done|cancelled|missed] | cancel <job-id> | add <json|->]   (owner reminders and recurring jobs; list shows titles, never notes)");
         println!("machinectl recordings [N] | recordings delete <recording-id>|--all   (phone recordings: metadata only; delete removes audio and transcript)");
         println!("machinectl scenario run <file.yaml> [--preview] | scenario replay <name> | demo printer [--preview] [--wait <seconds>]");
         println!("machinectl simulate week <scenario.yaml> [--report <path>]   (throwaway database under TMPDIR, fake provider, file simulator)");
@@ -60,6 +61,8 @@ fn run() -> Result<()> {
         "call" => (3..=6).contains(&args.len()),
         "memory" => (1..=4).contains(&args.len()),
         "recordings" => (1..=3).contains(&args.len()),
+        // Subcommands are checked by `neith_core::jobs::command`.
+        "jobs" => (1..=3).contains(&args.len()),
         _ => args.len() == 1,
     };
     ensure!(arguments_ok, "invalid command arguments");
@@ -215,6 +218,9 @@ fn run() -> Result<()> {
                         json!({"action":"policy_reevaluated","event_id":id,"decision":decision})
                     );
                 }
+                for job in &scheduled.jobs {
+                    println!("{job}");
+                }
                 for (id, behaviour, decision) in &scheduled.behaviours {
                     println!(
                         "{}",
@@ -367,6 +373,7 @@ fn run() -> Result<()> {
                 println!("{outcome}");
             }
         }
+        "jobs" => neith_core::jobs::command(&mut core, &args)?,
         "status" => println!(
             "{}",
             serde_json::to_string_pretty(&core.status(&registry)?)?
