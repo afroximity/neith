@@ -13,13 +13,18 @@ services:
       # weather. Never logged.
       NEITH_HOME_LAT: "${NEITH_HOME_LAT:-}"
       NEITH_HOME_LON: "${NEITH_HOME_LON:-}"
+      # Owner phone recordings (ADR 014): written by the telephony service,
+      # read by the speech-to-text service, deleted here on request/retention.
+      NEITH_RECORDINGS: /recordings
     volumes:
       - ./var/state:/state
       - ./var/output:/output
       - ./config:/config:ro
-      # Host sockets: provider gateway (deploy/provider-gateway, ADR 007) and
-      # telephony service (deploy/telephony, ADR 009/010).
+      # Host sockets: provider gateway (deploy/provider-gateway, ADR 007),
+      # telephony service (deploy/telephony, ADR 009/010/014) and the
+      # speech-to-text service (deploy/stt, ADR 012/014).
       - ./var/run:/run/neith
+      - ./var/recordings:/recordings
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

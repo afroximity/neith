@@ -6,6 +6,12 @@
 # At most one instrument per channel class until M3 routing exists; call
 # instruments are the exception: policy uses the first, `machinectl call` names one.
 #
+# One printer can serve everything (ADR 014): instead of channel_class, list
+# several classes, e.g. channel_classes = ["print_public", "print_private"].
+# That is an explicit opt-in; without it private content never reaches a
+# public printer. role = "<free text>" (optional, at most 200 characters) is
+# read by the model when it chooses where a phone reply goes.
+#
 # channel_class: print_public  (public content only)
 #                print_private (private content; never falls back to public)
 #                call          (spoken telephone call, public only; ADR 010)
@@ -19,6 +25,7 @@
 [[instrument]]
 id = "simulated-printer-1"
 channel_class = "print_public"
+# role = "the slip printer in the hall"
 driver = { kind = "text-preview", columns = 32 }
 transport = { kind = "file" }            # optional: path = "/output/other"
 
@@ -54,7 +61,11 @@ transport = { kind = "file" }            # optional: path = "/output/other"
 # var/run/telephony.sock (= /run/neith/telephony.sock in the container).
 # driver "speech": preset = daemon voice preset ("robot-1", "plain", ...),
 #   pre_silence_ms = silence after answer before the message (0..5000, default 1200),
-#   ring_timeout_s (5..120, default 30), max_call_s (10..300, default 90).
+#   ring_timeout_s (5..120, default 30), max_call_s (10..300, default 90),
+#   atmosphere ("none" | "line" | "old-line" | "ominous"; default: neith.toml
+#   [telephony] atmosphere), engine (TTS engine; default: [telephony] engine).
+# Phone replies (ADR 014) go back only on the line the message came from: a
+# call instrument is offered when its endpoint recorded the message.
 # transport "telephony": endpoint = daemon endpoint name, socket (default
 #   /run/neith/telephony.sock), caller_id (default "NEITH").
 # Gate off by default (`machinectl delivery enable phone-1`); default budget
@@ -66,6 +77,7 @@ transport = { kind = "file" }            # optional: path = "/output/other"
 # [[instrument]]
 # id = "phone-1"
 # channel_class = "call"
+# role = "the old telephone; for things that should be heard, not kept"
 # driver = { kind = "speech", preset = "robot-1", pre_silence_ms = 1200, ring_timeout_s = 30, max_call_s = 90 }
 # transport = { kind = "telephony", endpoint = "ht802-1" }
 # limits = { per_hour = 3, per_day = 10 }

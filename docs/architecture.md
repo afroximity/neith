@@ -1,6 +1,6 @@
 # Architecture (M0 core, M1 instrument model, M2 policy and behaviours)
 
-M1 replaced the single wired adapter with configured instruments; see [ADR 003](decisions/003-instrument-model.md). M1-05 split the worker step into two transactions with dead-letter recovery; see [ADR 004](decisions/004-crash-safe-dispatch.md) and "Dispatch" below. M1-06/M1-07 added the per-instrument delivery gate, rolling output budgets and the audit log; see [ADR 005](decisions/005-delivery-gate-and-budgets.md) and "Gate, budgets, audit" below. M2-01/M2-02 added the runtime config, clock, scheduler heartbeat, policy pipeline and decision chain; see [ADR 006](decisions/006-runtime-config-clock-policy.md) and "Policy v2 and scheduler" below. M2-03..M2-08 added the provider connector and gateway, the compose step, episodic memory, retention, the behaviours and the accelerated-week simulation; see [ADR 007](decisions/007-provider-connector-and-gateway.md), [ADR 008](decisions/008-compose-memory-retention-behaviours.md) and "M2 worker steps" below. M4+M5 added the call channel (`owner.call`, `speech` driver, `telephony` transport, the call worker lane and the `telephone.unanswered` voicemail event); see [ADR 010](decisions/010-call-channel.md) and "Call lane" below. The rest of this document describes the M0 core.
+M1 replaced the single wired adapter with configured instruments; see [ADR 003](decisions/003-instrument-model.md). M1-05 split the worker step into two transactions with dead-letter recovery; see [ADR 004](decisions/004-crash-safe-dispatch.md) and "Dispatch" below. M1-06/M1-07 added the per-instrument delivery gate, rolling output budgets and the audit log; see [ADR 005](decisions/005-delivery-gate-and-budgets.md) and "Gate, budgets, audit" below. M2-01/M2-02 added the runtime config, clock, scheduler heartbeat, policy pipeline and decision chain; see [ADR 006](decisions/006-runtime-config-clock-policy.md) and "Policy v2 and scheduler" below. M2-03..M2-08 added the provider connector and gateway, the compose step, episodic memory, retention, the behaviours and the accelerated-week simulation; see [ADR 007](decisions/007-provider-connector-and-gateway.md), [ADR 008](decisions/008-compose-memory-retention-behaviours.md) and "M2 worker steps" below. M4+M5 added the call channel (`owner.call`, `speech` driver, `telephony` transport, the call worker lane and the `telephone.unanswered` voicemail event); see [ADR 010](decisions/010-call-channel.md) and "Call lane" below. Phone batch 2 added inbound phone messages (recordings, a speech-to-text connector, the model's disposition, the envelope and seeded dice), instrument roles and multi-class printers, and call atmosphere; see [ADR 014](decisions/014-inbound-phone-disposition-dice.md) and "Inbound phone" below. The rest of this document describes the M0 core.
 
 One process runs the worker; the same `machinectl` executable opens the local database for operator commands. There is one Compose service, no exposed port, and no service bus. The Rust workspace keeps device code out of Core lifecycle logic.
 
@@ -96,6 +96,20 @@ Schema 4 added `events.policy` (JSON array of decisions) and `fingerprints` (nov
 The explain chain for exit criterion 4 is event → `behaviour_trigger` (referenced episode IDs) → policy decisions with named checks → fingerprint → episodes → `composed` + provider call → attempts → receipt; no message text.
 
 `core/src/simulate.rs` (`machinectl simulate week`) runs those same three steps under a `VirtualClock` stepped one minute at a time against a throwaway database (`PRAGMA synchronous=OFF`), the file simulator, the `Fake` provider (`Fake::failing` for scripted outages) and a canned weather reading, then checks the four exit criteria over every delivered event's explain chain. `scripts/acceptance.py` runs `scenarios/week_basic.yaml` inside the container on each pass.
+
+### Inbound phone (phone batch 2, ADR 014)
+
+```text
+telephony inbox ──(inbound-worker thread, own connection)──> recordings row ─commit─> ack
+recordings (pending) ──STT connector, no transaction──> transcript ─tx─> owner.message (source phone, private)
+   key 0 → suppressed remember_only        otherwise → pending awaiting_disposition
+main loop: Core::dispose ──model (Output::Json), no transaction──> disposition
+   → envelope (offered instruments, key 9 re-ask + cap, quiet hours) → dice (HMAC(salt, event id))
+   → the same row: pending phone_reply_scheduled, instrument, request, next_attempt_at  (or suppressed)
+claim/complete as for any job (gate, budget, pause, crash safety; reply calls never start in quiet hours)
+```
+
+The `run` loop order becomes schedule → compose → dispose → print tick; the call lane and the inbound worker run on their own threads and connections, and `run` exits non-zero if either stops. Schema 6 adds the `recordings` table (private `transcript` and `reason`). Speech-to-text, like the model, is a connector (`disabled`, `fake`, `service`); the service picks a local model or a cloud endpoint.
 
 ### Preview, demo and scenarios (M1-09)
 

@@ -25,7 +25,14 @@ struct Config {
 #[serde(deny_unknown_fields)]
 struct InstrumentConfig {
     id: String,
-    channel_class: ChannelClass,
+    /// One class, or `channel_classes` for several (ADR 014); exactly one of both.
+    #[serde(default)]
+    channel_class: Option<ChannelClass>,
+    #[serde(default)]
+    channel_classes: Option<Vec<ChannelClass>>,
+    /// Free text the model reads when it chooses an instrument (ADR 014).
+    #[serde(default)]
+    role: Option<String>,
     driver: DriverConfig,
     transport: TransportConfig,
     #[serde(default)]
@@ -94,8 +101,23 @@ enum DriverConfig {
         ring_timeout_s: u32,
         #[serde(default = "default_max_call_s")]
         max_call_s: u32,
+        /// Immersion profile; unset takes `[telephony] atmosphere` (ADR 014).
+        #[serde(default)]
+        atmosphere: Option<String>,
+        /// Preferred TTS engine; unset takes `[telephony] engine`.
+        #[serde(default)]
+        engine: Option<String>,
     },
 }
+/// Runtime defaults of the `speech` driver from `config/neith.toml`
+/// `[telephony]` (ADR 014); an instrument's own keys win.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CallDefaults {
+    pub atmosphere: Option<String>,
+    pub engine: Option<String>,
+}
+/// Longest `role` text in characters.
+pub const MAX_ROLE_CHARS: usize = 200;
 fn default_preset() -> String {
     "robot-1".into()
 }
@@ -245,7 +267,12 @@ fn status_timeout(ms: u64) -> Result<Duration> {
 
 pub struct Instrument {
     pub id: String,
+    /// The primary (first) class; `classes()` lists every class served.
     pub channel_class: ChannelClass,
+    channel_classes: Vec<ChannelClass>,
+    role: Option<String>,
+    /// Daemon endpoint of a call instrument (answers go back on the same line).
+    endpoint: Option<String>,
     driver: Box<dyn Driver>,
     transport: Box<dyn Transport>,
     limits: Option<Limits>,
@@ -269,11 +296,71 @@ impl Instrument {
         Ok(Self {
             id: id.into(),
             channel_class,
+            channel_classes: vec![channel_class],
+            role: None,
+            endpoint: None,
             driver,
             transport,
             limits: None,
             retry_backoff: None,
         })
+    }
+    /// Serves several classes (an explicit owner opt-in, ADR 014); the first is
+    /// the primary. Call instruments serve `call` only.
+    pub fn with_classes(mut self, classes: Vec<ChannelClass>) -> Result<Self> {
+        ensure!(!classes.is_empty(), "channel_classes must not be empty");
+        for (i, c) in classes.iter().enumerate() {
+            ensure!(
+                !classes[..i].contains(c),
+                "duplicate entry in channel_classes"
+            );
+        }
+        ensure!(
+            !classes.contains(&ChannelClass::Call) || classes.len() == 1,
+            "a call instrument serves only the call class"
+        );
+        self.channel_class = classes[0];
+        self.channel_classes = classes;
+        Ok(self)
+    }
+    /// Free-text role the model reads (at most 200 characters, one line).
+    pub fn with_role(mut self, role: &str) -> Result<Self> {
+        let role = role.trim();
+        ensure!(
+            !role.is_empty()
+                && role.chars().count() <= MAX_ROLE_CHARS
+                && !role.chars().any(char::is_control),
+            "role must be 1..=200 characters without control characters"
+        );
+        self.role = Some(role.into());
+        Ok(self)
+    }
+    /// Every channel class this instrument serves, primary first.
+    pub fn classes(&self) -> &[ChannelClass] {
+        &self.channel_classes
+    }
+    /// Whether this instrument serves `class`.
+    pub fn serves(&self, class: ChannelClass) -> bool {
+        self.channel_classes.contains(&class)
+    }
+    /// Whether one of its classes accepts content of `privacy`.
+    pub fn accepts(&self, privacy: Privacy) -> bool {
+        self.channel_classes.iter().any(|c| c.accepts(privacy))
+    }
+    pub fn role(&self) -> Option<&str> {
+        self.role.as_deref()
+    }
+    /// The daemon endpoint of a call instrument.
+    pub fn call_endpoint(&self) -> Option<&str> {
+        self.endpoint.as_deref()
+    }
+    /// `call` or `print`: the kind the model sees among offered instruments.
+    pub fn kind(&self) -> &'static str {
+        if self.is_call() {
+            "call"
+        } else {
+            "print"
+        }
     }
     /// Overrides Core's automatic retry delays for this instrument.
     pub fn with_retry_backoff(mut self, backoff: Vec<Duration>) -> Self {
@@ -326,7 +413,7 @@ impl Instrument {
         payload: &RenderedPayload,
     ) -> Result<DeliveryReceipt> {
         ensure!(
-            self.channel_class.accepts(request.intent.privacy),
+            self.accepts(request.intent.privacy),
             "privacy class not accepted by this instrument"
         );
         ensure!(
@@ -360,6 +447,8 @@ impl Instrument {
             .retry_backoff()
             .map(|b| b.iter().map(Duration::as_secs).collect::<Vec<_>>());
         json!({"id": self.id, "channel_class": self.channel_class.as_str(),
+               "channel_classes": self.channel_classes.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+               "role": self.role,
                "driver": self.driver.kind(), "transport": self.transport.kind(),
                "physical": self.physical(), "limits": limits, "retry_backoff_s": retry})
     }
@@ -377,11 +466,13 @@ impl Registry {
                 // Several instruments per class need a reviewed routing rule (M3).
                 // Calls are the exception (ADR 010): policy routes to the first
                 // call instrument, `machinectl call` names one explicitly.
-                ensure!(
-                    a.channel_class != b.channel_class || a.is_call(),
-                    "more than one instrument for {}",
-                    a.channel_class.as_str()
-                );
+                for class in a.classes() {
+                    ensure!(
+                        !b.serves(*class) || a.is_call(),
+                        "more than one instrument for {}",
+                        class.as_str()
+                    );
+                }
             }
         }
         Ok(Self { instruments })
@@ -392,6 +483,9 @@ impl Registry {
             instruments: vec![Instrument {
                 id: "simulated-printer-1".into(),
                 channel_class: ChannelClass::PrintPublic,
+                channel_classes: vec![ChannelClass::PrintPublic],
+                role: None,
+                endpoint: None,
                 driver: Box::new(TextPreview::default()),
                 transport: Box::new(FileTransport {
                     output: output.into(),
@@ -408,10 +502,24 @@ impl Registry {
         }
     }
     pub fn from_toml(text: &str, default_output: &Path) -> Result<Self> {
+        Self::from_toml_with(text, default_output, &CallDefaults::default())
+    }
+    /// `from_toml` with the runtime defaults of call instruments.
+    pub fn from_toml_with(
+        text: &str,
+        default_output: &Path,
+        defaults: &CallDefaults,
+    ) -> Result<Self> {
         let config: Config = toml::from_str(text).context("invalid instrument config")?;
         let mut instruments = Vec::new();
         for c in config.instruments {
-            let call = c.channel_class == ChannelClass::Call;
+            let classes = match (c.channel_class, c.channel_classes) {
+                (Some(class), None) => vec![class],
+                (None, Some(classes)) => classes,
+                _ => bail!("set exactly one of channel_class and channel_classes"),
+            };
+            ensure!(!classes.is_empty(), "channel_classes must not be empty");
+            let call = classes.contains(&ChannelClass::Call);
             ensure!(
                 call == matches!(c.driver, DriverConfig::Speech { .. })
                     && call == matches!(c.transport, TransportConfig::Telephony { .. }),
@@ -428,12 +536,18 @@ impl Registry {
                     pre_silence_ms,
                     ring_timeout_s,
                     max_call_s,
-                } => Box::new(Speech::new(
-                    &preset,
-                    pre_silence_ms,
-                    ring_timeout_s,
-                    max_call_s,
-                )?),
+                    atmosphere,
+                    engine,
+                } => Box::new(
+                    Speech::new(&preset, pre_silence_ms, ring_timeout_s, max_call_s)?.with_voice(
+                        atmosphere.as_deref().or(defaults.atmosphere.as_deref()),
+                        engine.as_deref().or(defaults.engine.as_deref()),
+                    )?,
+                ),
+            };
+            let endpoint = match &c.transport {
+                TransportConfig::Telephony { endpoint, .. } => Some(endpoint.clone()),
+                _ => None,
             };
             let transport: Box<dyn Transport> = match c.transport {
                 TransportConfig::File { path } => Box::new(FileTransport {
@@ -469,7 +583,12 @@ impl Registry {
                     caller_id,
                 } => Box::new(Telephony::new(socket, &endpoint, &caller_id)?),
             };
-            let mut instrument = Instrument::new(&c.id, c.channel_class, driver, transport)?;
+            let mut instrument =
+                Instrument::new(&c.id, classes[0], driver, transport)?.with_classes(classes)?;
+            instrument.endpoint = endpoint;
+            if let Some(role) = c.role {
+                instrument = instrument.with_role(&role)?;
+            }
             if let Some(l) = c.limits {
                 instrument = instrument.with_limits(Limits::new(l.per_hour, l.per_day)?);
             }
@@ -487,8 +606,19 @@ impl Registry {
     }
     /// Loads `path` when it exists; otherwise the simulator default.
     pub fn load(path: &Path, default_output: &Path) -> Result<(Self, &'static str)> {
+        Self::load_with(path, default_output, &CallDefaults::default())
+    }
+    /// `load` with the runtime defaults of call instruments.
+    pub fn load_with(
+        path: &Path,
+        default_output: &Path,
+        defaults: &CallDefaults,
+    ) -> Result<(Self, &'static str)> {
         match std::fs::read_to_string(path) {
-            Ok(text) => Ok((Self::from_toml(&text, default_output)?, "file")),
+            Ok(text) => Ok((
+                Self::from_toml_with(&text, default_output, defaults)?,
+                "file",
+            )),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Ok((Self::simulator(default_output), "default"))
             }
@@ -496,7 +626,7 @@ impl Registry {
         }
     }
     pub fn route(&self, class: ChannelClass) -> Option<&Instrument> {
-        self.instruments.iter().find(|i| i.channel_class == class)
+        self.instruments.iter().find(|i| i.serves(class))
     }
     pub fn get(&self, id: &str) -> Option<&Instrument> {
         self.instruments.iter().find(|i| i.id == id)

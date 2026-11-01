@@ -425,6 +425,7 @@ fn retention_redacts_owner_text_and_deletes_expired_episodes_on_schedule() {
         owner_text_days: 30,
         episodes_days: 40,
         events_days: 180,
+        recordings_days: 0,
     });
     let mut env = Env::new(config, local(0, 10, 0));
     let msg = owner("RETENTION-SENTINEL anahtar dolapta");
@@ -663,7 +664,7 @@ fn schema_four_database_migrates_to_five() {
             .unwrap(),
         SCHEMA_VERSION
     );
-    assert_eq!(SCHEMA_VERSION, 5);
+    assert_eq!(SCHEMA_VERSION, 6);
     for table in [
         "provider_calls",
         "weather_cache",

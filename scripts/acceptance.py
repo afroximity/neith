@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated M0/M1-05/M1-06/M2-01/M2-02/M2-03..08/M4 acceptance, repeated twice. Keeps evidence under var/acceptance-* ."""
+"""Isolated M0/M1-05/M1-06/M2-01/M2-02/M2-03..08/M4/phone batch 2 acceptance, repeated twice. Keeps evidence under var/acceptance-* ."""
 import json
 import os
 from pathlib import Path
@@ -41,24 +41,78 @@ driver = { kind = "speech", preset = "robot-1", pre_silence_ms = 1200, ring_time
 transport = { kind = "telephony", endpoint = "lab-1" }
 retry = { backoff_s = [1] }
 """
+# Phone batch 2 (ADR 014): one printer serving both print classes (the owner's
+# explicit opt-in), plus the softphone line the fake inbox recordings come from.
+PHONE_INSTRUMENTS = """[[instrument]]
+id = "simulated-printer-1"
+channel_classes = ["print_public", "print_private"]
+role = "the only printer"
+driver = { kind = "text-preview", columns = 32 }
+transport = { kind = "file" }
 
-class FakeTelephony:
-    """Host-side stand-in for `neith-telephony` (ADR 009/010 protocol): one NDJSON
-    request per connection. Text containing NOANSWER rings out; anything else is
-    answered. Never places a call."""
-    def __init__(self, directory):
+[[instrument]]
+id = "lab-1"
+channel_class = "call"
+role = "the softphone"
+driver = { kind = "speech", preset = "robot-1", pre_silence_ms = 1200, ring_timeout_s = 5, max_call_s = 20 }
+transport = { kind = "telephony", endpoint = "lab-1" }
+"""
+# No quiet hours, inbound on, the STT socket, immediate `soon` replies, no
+# silence or echo dice, so the block runs in seconds.
+PHONE_CONFIG = """[schedule]
+timezone = "UTC"
+quiet_start = "00:00"
+quiet_end = "00:00"
+heartbeat_minutes = 1
+[budget]
+autonomous_per_day = 1000
+[novelty]
+window_hours = 0
+[behaviours]
+daily_summary = false
+[telephony]
+inbound = true
+poll_s = 1
+atmosphere = "old-line"
+[stt]
+connector = "service"
+timeout_s = 10
+[disposition]
+silence_p = 0
+echo_p = 0
+soon_minutes = [0, 0]
+"""
+
+def bind_unix(directory, name):
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    # Bind by relative name: the absolute host path can exceed sun_path.
+    cwd = os.getcwd()
+    os.chdir(directory)
+    try:
+        sock.bind(name)
+    finally:
+        os.chdir(cwd)
+    (directory / name).chmod(0o600)
+    sock.listen(8)
+    return sock
+
+def read_line(conn):
+    data = b''
+    while not data.endswith(b'\n'):
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+class FakeStt:
+    """Host-side stand-in for the STT service (spec interface 3): checks the
+    recording exists under the recordings root and returns a fixed transcript."""
+    def __init__(self, directory, recordings):
         self.requests = []
-        self.path = directory / 'telephony.sock'
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        # Bind by relative name: the absolute host path can exceed sun_path.
-        cwd = os.getcwd()
-        os.chdir(directory)
-        try:
-            self.sock.bind('telephony.sock')
-        finally:
-            os.chdir(cwd)
-        self.path.chmod(0o600)
-        self.sock.listen(8)
+        self.recordings = recordings
+        self.path = directory / 'stt.sock'
+        self.sock = bind_unix(directory, 'stt.sock')
         threading.Thread(target=self.serve, daemon=True).start()
     def serve(self):
         while True:
@@ -67,18 +121,50 @@ class FakeTelephony:
             except OSError:
                 return
             with conn:
-                data = b''
-                while not data.endswith(b'\n'):
-                    chunk = conn.recv(4096)
-                    if not chunk:
-                        break
-                    data += chunk
                 try:
-                    request = json.loads(data)
+                    request = json.loads(read_line(conn))
                 except ValueError:
                     continue
                 self.requests.append(request)
-                if request.get('op') == 'health':
+                found = (self.recordings / request.get('path', '')).is_file()
+                response = {'id': request.get('id'), 'ok': found, 'language': 'tr', 'audio_ms': 9000,
+                            'duration_ms': 300, 'engine': 'fake-stt', 'model': 'none',
+                            'error': None if found else 'not_found', 'usage': {'cost_usd': None},
+                            'text': 'PHONE_SENTINEL kapı açık kaldı' if found else None}
+                conn.sendall((json.dumps(response) + '\n').encode())
+    def close(self):
+        self.sock.close()
+        self.path.unlink(missing_ok=True)
+
+class FakeTelephony:
+    """Host-side stand-in for `neith-telephony` (ADR 009/010 protocol): one NDJSON
+    request per connection. Text containing NOANSWER rings out; anything else is
+    answered. Never places a call. `inbox`/`ack` serve `items` until acknowledged."""
+    def __init__(self, directory):
+        self.requests = []
+        self.items = []
+        self.acked = set()
+        self.path = directory / 'telephony.sock'
+        self.sock = bind_unix(directory, 'telephony.sock')
+        threading.Thread(target=self.serve, daemon=True).start()
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                try:
+                    request = json.loads(read_line(conn))
+                except ValueError:
+                    continue
+                self.requests.append(request)
+                if request.get('op') == 'inbox':
+                    response = {'ok': True, 'items': [i for i in self.items if i['id'] not in self.acked]}
+                elif request.get('op') == 'ack':
+                    self.acked.add(request.get('id'))
+                    response = {'ok': True}
+                elif request.get('op') == 'health':
                     response = {'ok': True, 'registered': {'lab-1': True, 'ht802-1': False}, 'engine': 'fake'}
                 else:
                     answered = 'NOANSWER' not in request.get('text', '')
@@ -107,15 +193,19 @@ def scenario(number):
     conf.mkdir(mode=0o700)
     run_dir = root / 'run'
     run_dir.mkdir(mode=0o700)
-    telephony = None
+    recordings = root / 'recordings'
+    recordings.mkdir(mode=0o700)
+    telephony = stt = None
     (conf / 'neith.toml').write_text(RELAXED)
     config = root / 'compose.json'
     config.write_text(json.dumps({'services': {'neith': {
         'image': IMAGE,
         'user': f'{os.getuid()}:{os.getgid()}',
         'environment': {'NEITH_DB': '/state/neith.db', 'NEITH_OUTPUT': '/output', 'NEITH_PROVIDER': 'fake',
-                        'NEITH_CONFIG': '/config/neith.toml', 'NEITH_INSTRUMENTS': '/config/instruments.toml'},
-        'volumes': [f'{state}:/state', f'{output}:/output', f'{conf}:/config:ro', f'{run_dir}:/run/neith'],
+                        'NEITH_CONFIG': '/config/neith.toml', 'NEITH_INSTRUMENTS': '/config/instruments.toml',
+                        'NEITH_RECORDINGS': '/recordings'},
+        'volumes': [f'{state}:/state', f'{output}:/output', f'{conf}:/config:ro', f'{run_dir}:/run/neith',
+                    f'{recordings}:/recordings'],
         'read_only': True,
         'cap_drop': ['ALL'], 'security_opt': ['no-new-privileges:true'],
         'healthcheck': {'test': ['CMD', 'machinectl', 'health'], 'interval': '1s', 'timeout': '12s', 'retries': 15},
@@ -199,7 +289,7 @@ def scenario(number):
         db.close()
         dc('up', '-d', '--wait', capture_output=True)
         started = dc('logs', '--no-color', capture_output=True).stdout
-        assert '"schema_version":5' in started and '"provider":"fake"' in started and '"runtime_config":"file"' in started and '"dead_letter":1' in started
+        assert '"schema_version":6' in started and '"provider":"fake"' in started and '"runtime_config":"file"' in started and '"dead_letter":1' in started
         row = wait_state(in_doubt['event_id'], 'dead_letter')
         assert row['attempts'] == 2 and row['last_error'] == 'in_doubt'
         time.sleep(1)
@@ -263,7 +353,7 @@ def scenario(number):
             assert db.execute('select count(*) from memory').fetchone()[0] == 6
             assert db.execute("select count(*) from audit where action not in ('heartbeat', 'retention')").fetchone()[0] == 10
             assert db.execute("select count(*) from audit where action = 'retention'").fetchone()[0] >= 1
-            assert db.execute('pragma user_version').fetchone()[0] == 5
+            assert db.execute('pragma user_version').fetchone()[0] == 6
         db.close()
         assert len(list(output.glob('*/print.txt'))) == 6
         assert 'PRIVATE_SENTINEL' not in dc('logs', '--no-color', capture_output=True).stdout
@@ -403,11 +493,70 @@ def scenario(number):
         logs = dc('logs', '--no-color', capture_output=True).stdout
         assert '"action":"telephone_unanswered"' in logs
         assert 'CALL_SENTINEL' not in json.dumps(evidence) + logs
-        print(f'Acceptance pass {number}: PASS (kill/recreate, queue, memory, pause, print, suppression, failure, retry, dedupe, dead letter, replay, delivery gate, audit, schema 5, owner reply via fake provider, provider usage, episodes, quiet hours, urgent, novelty, communication budget, deferral, explain, simulated week: 4 exit criteria, call probe, quiet-hours call, answered call, unanswered call -> retry -> voicemail event)')
+        # Phone batch 2 (ADR 014): the owner leaves two messages on the fake
+        # telephony inbox; the fake STT service transcribes them; the `fake`
+        # model connector disposes; one printer with both print classes prints
+        # the reply. Key 0 only remembers. Nothing logged carries the words.
+        stt = FakeStt(run_dir, recordings)
+        said = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        month = recordings / said[:7]
+        month.mkdir(exist_ok=True)
+        for rid, keys in (('acc-rec-9', '9'), ('acc-rec-0', '0#')):
+            meta = {'id': rid, 'endpoint': 'lab-1', 'started_at': said, 'ended_at': said, 'duration_ms': 9000,
+                    'keys': keys, 'hangup_by': 'caller', 'audio_sha256': '0' * 64}
+            (month / f'{rid}.wav').write_bytes(b'RIFF....WAVEfake')
+            (month / f'{rid}.json').write_text(json.dumps(meta))
+            telephony.items.append(meta)
+        (conf / 'instruments.toml').write_text(PHONE_INSTRUMENTS)
+        (conf / 'neith.toml').write_text(PHONE_CONFIG)
+        dc('down', capture_output=True)
+        dc('up', '-d', '--wait', capture_output=True)
+        deadline = time.monotonic() + 30
+        while True:
+            recs = {r['id']: r for r in ctl_lines('recordings')}
+            if len(recs) == 2 and all(r['event_id'] for r in recs.values()):
+                replied = recs['acc-rec-9']['event_id']
+                if wait_state(replied, 'delivered'):
+                    break
+            assert time.monotonic() < deadline, recs
+            time.sleep(.5)
+        assert telephony.acked == {'acc-rec-9', 'acc-rec-0'}
+        assert sorted(r['path'] for r in stt.requests) == sorted(f'{said[:7]}/{rid}.wav' for rid in ('acc-rec-0', 'acc-rec-9'))
+        assert all(r['stt'] == 'done' and r['stt_engine'] == 'fake-stt' and r['audio'] for r in recs.values())
+        remembered = wait_state(recs['acc-rec-0']['event_id'], 'suppressed')
+        assert remembered['decision'] == 'remember_only'
+        chain = ctl('explain', replied)
+        assert chain['event']['source'] == 'phone' and chain['event']['privacy'] == 'private'
+        assert chain['instrument'] == 'simulated-printer-1' and chain['decision'] == 'phone_reply_scheduled'
+        assert chain['recording']['keys'] == '9'
+        assert [p['stage'] for p in chain['policy']] == ['intake', 'disposition']
+        assert {'phone_message', 'disposition', 'dice'} <= {a['action'] for a in chain['audit']}
+        assert chain['provider_calls'][0]['behaviour'] == 'phone_disposition'
+        assert ctl('explain', recs['acc-rec-0']['event_id'])['provider_calls'] == []
+        slips = [p.read_text() for p in output.glob('*/print.txt') if 'KAYIT' in p.read_text()]
+        assert len(slips) == 1 and f'KAYIT {said[11:16]}' in slips[0], slips
+        status = ctl('status')
+        printer = [i for i in status['instruments'] if i['id'] == 'simulated-printer-1'][0]
+        assert printer['channel_classes'] == ['print_public', 'print_private'] and printer['role'] == 'the only printer'
+        assert status['schedule']['telephony']['atmosphere'] == 'old-line'
+        deleted = ctl('recordings', 'delete', 'acc-rec-9')
+        assert deleted == {'action': 'recording_delete', 'recording': 'acc-rec-9', 'deleted': True}
+        assert not (month / 'acc-rec-9.wav').exists() and not (month / 'acc-rec-9.json').exists()
+        assert (month / 'acc-rec-0.wav').exists()
+        logs = dc('logs', '--no-color', capture_output=True).stdout
+        assert '"action":"inbox"' in logs and '"action":"disposition"' in logs and '"action":"transcribe"' in logs
+        with sqlite3.connect(state / 'neith.db') as db:
+            assert db.execute("select transcript from recordings where id='acc-rec-9'").fetchone()[0] == '[redacted]'
+            assert 'PHONE_SENTINEL' in db.execute("select transcript from recordings where id='acc-rec-0'").fetchone()[0]
+        db.close()
+        assert 'PHONE_SENTINEL' not in json.dumps(evidence) + logs + ''.join(slips)
+        print(f'Acceptance pass {number}: PASS (kill/recreate, queue, memory, pause, print, suppression, failure, retry, dedupe, dead letter, replay, delivery gate, audit, schema 6, owner reply via fake provider, provider usage, episodes, quiet hours, urgent, novelty, communication budget, deferral, explain, simulated week: 4 exit criteria, call probe, quiet-hours call, answered call, unanswered call -> retry -> voicemail event, phone inbox -> STT -> disposition -> reply slip, key 0 remembers, recordings delete)')
     finally:
         output.chmod(0o700)
         if telephony:
             telephony.close()
+        if stt:
+            stt.close()
         (root / 'transcript.json').write_text(json.dumps(evidence, indent=2))
         dc('down', capture_output=True)
         print(f'Evidence: {root.relative_to(ROOT)}')

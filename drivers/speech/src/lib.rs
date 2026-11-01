@@ -10,6 +10,10 @@ pub struct Speech {
     pub pre_silence_ms: u32,
     pub ring_timeout_s: u32,
     pub max_call_s: u32,
+    /// Immersion profile passed to the daemon (`line`, `old-line`, ...; ADR 014).
+    pub atmosphere: Option<String>,
+    /// Preferred text-to-speech engine passed to the daemon.
+    pub engine: Option<String>,
 }
 impl Default for Speech {
     fn default() -> Self {
@@ -18,6 +22,8 @@ impl Default for Speech {
             pre_silence_ms: 1200,
             ring_timeout_s: 30,
             max_call_s: 90,
+            atmosphere: None,
+            engine: None,
         }
     }
 }
@@ -34,9 +40,19 @@ impl Speech {
             pre_silence_ms,
             ring_timeout_s,
             max_call_s,
+            atmosphere: None,
+            engine: None,
         };
         speech.intent("x".into()).validate()?;
         Ok(speech)
+    }
+    /// Sets the atmosphere profile and the preferred engine (validated lexically;
+    /// the daemon decides whether they exist).
+    pub fn with_voice(mut self, atmosphere: Option<&str>, engine: Option<&str>) -> Result<Self> {
+        self.atmosphere = atmosphere.map(str::to_owned);
+        self.engine = engine.map(str::to_owned);
+        self.intent("x".into()).validate()?;
+        Ok(self)
     }
     fn intent(&self, text: String) -> CallIntent {
         CallIntent {
@@ -45,6 +61,8 @@ impl Speech {
             pre_silence_ms: self.pre_silence_ms,
             ring_timeout_s: self.ring_timeout_s,
             max_call_s: self.max_call_s,
+            atmosphere: self.atmosphere.clone(),
+            engine: self.engine.clone(),
         }
     }
 }
@@ -119,5 +137,19 @@ mod tests {
         assert!(Speech::new("plain", 6000, 30, 90).is_err());
         assert!(Speech::new("plain", 0, 4, 90).is_err());
         assert!(Speech::new("plain", 0, 30, 301).is_err());
+        assert!(Speech::default()
+            .with_voice(Some("Old Line"), None)
+            .is_err());
+    }
+    #[test]
+    fn atmosphere_and_engine_pass_through() {
+        let d = Speech::default()
+            .with_voice(Some("old-line"), Some("piper"))
+            .unwrap();
+        let payload = d.render(&request("Merhaba")).unwrap();
+        assert_eq!(
+            String::from_utf8(payload.body).unwrap(),
+            r#"{"text":"Merhaba","preset":"robot-1","pre_silence_ms":1200,"ring_timeout_s":30,"max_call_s":90,"atmosphere":"old-line","engine":"piper"}"#
+        );
     }
 }

@@ -28,14 +28,24 @@ autonomous_per_day = 3
 window_hours = 24
 
 [provider]
-# Who phrases behaviour text (daily summary, owner replies, pattern notices):
+# The model connector that phrases behaviour text and decides phone replies
+# (daily summary, owner replies, pattern notices, phone dispositions). Every
+# connector is interchangeable; "the model" means whichever is selected here:
 # "disabled" (deterministic Turkish fallback text, no calls), "fake" (tests),
-# "claude-code" (host gateway, ADR 007). NEITH_PROVIDER in .env overrides it.
+# "claude-code" (subscription CLI behind the host gateway, ADR 007),
+# "openai-compatible" (any HTTP endpoint with that API shape: a hosted API, a
+# router, or a local server such as Ollama/llama.cpp/vLLM; ADR 013).
+# NEITH_PROVIDER in .env overrides it.
 connector = "disabled"
 # Gateway socket inside the container (Compose mounts ./var/run here).
 socket = "/run/neith/provider.sock"
 # Deadline of one provider call, 5..300 seconds; after it the fallback text prints.
 timeout_s = 60
+# openai-compatible only: endpoint, model, and the NAME of the environment
+# variable that holds the API key (the key itself lives in .env, never here).
+# base_url = "http://127.0.0.1:11434/v1"
+# model = "qwen2.5:7b-instruct"
+# api_key_env = "NEITH_MODEL_API_KEY"
 
 [retention]
 # Daily retention pass (ADR 008), 1..3650 days each. Owner message text is
@@ -45,6 +55,10 @@ owner_text_days = 30
 episodes_days = 180
 # Other event text is redacted and heartbeat rows deleted after events_days.
 events_days = 180
+# Phone recordings (audio, metadata file, transcript; ADR 014), 0..3650 days;
+# 0 keeps them forever (owner decision). `machinectl recordings delete <id>|--all`
+# deletes on demand.
+recordings_days = 0
 
 [behaviours]
 # Daily summary at this local time, once per day, never during quiet hours
@@ -54,3 +68,48 @@ daily_summary_at = "08:30"
 # One notice when the same observation was suppressed as a repeat 3 times in
 # 7 days; then a 7-day cooldown for that observation.
 pattern_notice = true
+
+[telephony]
+# Inbound phone messages (ADR 014): poll the telephony service's inbox for
+# recordings the owner left (lift the handset, speak, hang up). Off by default.
+inbound = false
+# Telephony service socket (inbox/ack); Compose mounts ./var/run here.
+socket = "/run/neith/telephony.sock"
+# Seconds between inbox polls, 1..300.
+poll_s = 5
+# Immersion profile of every call: "none", "line" (click, line hiss), "old-line"
+# (adds crackle), "ominous" (faint hum, longer silence). An instrument's own
+# driver key `atmosphere` wins.
+atmosphere = "line"
+# Preferred text-to-speech engine of every call ("piper", "espeak", or a cloud
+# engine the telephony service offers); unset leaves the choice to the service.
+# engine = "piper"
+
+[stt]
+# Speech-to-text connector for phone recordings: "disabled" (keys only, no
+# words), "fake" (tests), "service" (the STT socket, which runs a local model
+# or a cloud transcription endpoint, chosen on the host; ADR 012).
+connector = "disabled"
+socket = "/run/neith/stt.sock"
+# Deadline of one transcription, 5..300 seconds; failures retry after 1, 5 and
+# 15 minutes, then the message is kept without words.
+timeout_s = 60
+# Spoken language hint.
+language = "tr"
+
+[disposition]
+# The dice of phone replies (ADR 014): seeded per message, shown in
+# `machinectl explain`. Key 9 ("I need an answer") is never silenced.
+# Probability that a reply is silently dropped, 0..1.
+silence_p = 0.1
+# Probability that a later daily summary mentions the message days after, 0..1.
+echo_p = 0.05
+# Delay ranges in minutes [lo, hi] for the model's "soon" and "hours".
+soon_minutes = [2, 20]
+hours_minutes = [40, 300]
+# "tomorrow": next local day between quiet_end + 30 min and this time.
+tomorrow_latest = "21:00"
+# "when_relevant": with the next daily summary, else this many days [lo, hi].
+when_relevant_days = [1, 4]
+# Longest reply in characters, 20..1000.
+max_chars = 280
