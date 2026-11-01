@@ -10,6 +10,13 @@ Protocol: one newline-delimited JSON request per connection.
        -> {"id", "outcome", "ring_ms", "talk_ms", "audio_sha256", "audio_ms", "engine",
            "atmosphere", "error"}
           outcome: answered | no_answer | busy | rejected | failed | unavailable | invalid
+  Segmented call (ADR 019): "segments" instead of "text",
+           [{"tts": "..."}, {"audio": "clips/<file>.wav"}, {"pause_ms": 800},
+            {"collect": {"max_digits": 1, "timeout_s": 8, "valid": "12"}}]
+       -> the call response plus "collected" (digits of the first collect window, "" if none)
+          and "segments": [{"kind", "audio_ms", "start_ms", "end_ms", "digits"?}, ...]
+          (times relative to answer, null where the call never got). Plain text requests
+          and their responses are unchanged.
   Health: {"op": "health"}
        -> {"ok", "registered": {"ht802-1": bool, "lab-1": bool, ...}, "engine", "engines",
            "inbound", "error"}
@@ -31,7 +38,7 @@ Usage:
   neith-telephony.py serve --socket PATH --endpoints ht802-1,lab-1 [options]
   neith-telephony.py render --preset robot-1 --text "..." --out FILE [--atmosphere line --seed S]
   neith-telephony.py render-inbound --atmosphere line --out-dir DIR
-  neith-telephony.py call --socket PATH --endpoint lab-1 --text "..." [options]
+  neith-telephony.py call --socket PATH --endpoint lab-1 (--text "..." | --segments JSON) [options]
   neith-telephony.py health|inbox --socket PATH
   neith-telephony.py ack --socket PATH --id ID
 """
@@ -75,7 +82,8 @@ REQUEST_ID = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 ENDPOINT = re.compile(r"^[a-z0-9-]{1,32}$")
 CALLER_ID = re.compile(r"^[A-Za-z0-9 ._-]{1,32}$")
 REQUEST_KEYS = {"id", "delivery_id", "endpoint", "caller_id", "text", "preset",
-                "pre_silence_ms", "ring_timeout_s", "max_call_s", "atmosphere", "engine"}
+                "pre_silence_ms", "ring_timeout_s", "max_call_s", "atmosphere", "engine",
+                "segments"}
 DEFAULTS = {"caller_id": "NEITH", "pre_silence_ms": 1200, "ring_timeout_s": 30,
             "max_call_s": 90, "atmosphere": "line", "engine": None}
 
@@ -102,6 +110,20 @@ SWEEP_INTERVAL_S = 0.5
 DONE_GRACE_S = 10.0         # recording without MixMonitor's done marker, after hangup
 ORPHAN_AGE_S = 3600.0       # untracked recording without done marker: import after this
 RANGES = {"pre_silence_ms": (0, 5000), "ring_timeout_s": (5, 120), "max_call_s": (5, 600)}
+
+# Interactive call segments (ADR 019): `segments` replaces `text`. Each segment is one of
+# {"tts": "..."}, {"audio": "clips/<file>.wav"}, {"pause_ms": n},
+# {"collect": {"max_digits", "timeout_s", "valid"}}.
+MAX_SEGMENTS = 16
+MAX_SEGMENT_TEXT_CHARS = 2000      # all tts segments together
+MAX_COLLECTS = 4
+PAUSE_RANGE_MS = (100, 10000)
+COLLECT_DIGITS_RANGE = (1, 8)
+COLLECT_TIMEOUT_RANGE_S = (1, 30)
+COLLECT_DEFAULTS = {"max_digits": 1, "timeout_s": 8, "valid": "0123456789*#"}
+COLLECT_VALID = set("0123456789*#")
+CLIP_PATH = re.compile(r"^clips/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.wav$")
+CLIP_MAX_BYTES = 64 * 1024 * 1024
 
 # Robot presets: sox effects applied at the engine's sample rate, before the common telephone
 # tail (band limit 300-3400 Hz, 8 kHz mono, normalize to -3 dBFS, leading silence). The owner
@@ -166,13 +188,18 @@ def validate_call(req, endpoints):
         raise Invalid("unknown_atmosphere")
     if out["engine"] is not None and out["engine"] not in TTS_CHAIN:
         raise Invalid("unknown_engine")
-    text = out.get("text")
-    if not isinstance(text, str):
-        raise Invalid("bad_text")
-    text = clean_text(text)
-    if not text or len(text) > MAX_TEXT_CHARS:
-        raise Invalid("bad_text")
-    out["text"] = text
+    if "segments" in out:
+        if "text" in out:
+            raise Invalid("text_and_segments")
+        out["segments"] = validate_segments(out["segments"])
+    else:
+        text = out.get("text")
+        if not isinstance(text, str):
+            raise Invalid("bad_text")
+        text = clean_text(text)
+        if not text or len(text) > MAX_TEXT_CHARS:
+            raise Invalid("bad_text")
+        out["text"] = text
     for key, (low, high) in RANGES.items():
         value = out[key]
         if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
@@ -180,11 +207,79 @@ def validate_call(req, endpoints):
     return out
 
 
+def _int_in(value, low, high):
+    return not isinstance(value, bool) and isinstance(value, int) and low <= value <= high
+
+
+def validate_segments(segments):
+    """Normalized segment list or Invalid. Each segment is a dict with exactly one key."""
+    if not isinstance(segments, list) or not 1 <= len(segments) <= MAX_SEGMENTS:
+        raise Invalid("bad_segments")
+    out = []
+    chars = 0
+    collects = 0
+    for seg in segments:
+        if not isinstance(seg, dict) or len(seg) != 1:
+            raise Invalid("bad_segment")
+        kind, value = next(iter(seg.items()))
+        if kind == "tts":
+            text = clean_text(value) if isinstance(value, str) else ""
+            if not text:
+                raise Invalid("bad_segment_tts")
+            chars += len(text)
+            out.append({"tts": text})
+        elif kind == "audio":
+            if not isinstance(value, str) or not CLIP_PATH.match(value) or ".." in value:
+                raise Invalid("bad_segment_audio")
+            out.append({"audio": value})
+        elif kind == "pause_ms":
+            if not _int_in(value, *PAUSE_RANGE_MS):
+                raise Invalid("bad_segment_pause")
+            out.append({"pause_ms": value})
+        elif kind == "collect":
+            if not isinstance(value, dict) or set(value) - set(COLLECT_DEFAULTS):
+                raise Invalid("bad_segment_collect")
+            spec = dict(COLLECT_DEFAULTS)
+            spec.update({k: v for k, v in value.items() if v is not None})
+            if not _int_in(spec["max_digits"], *COLLECT_DIGITS_RANGE) \
+                    or not _int_in(spec["timeout_s"], *COLLECT_TIMEOUT_RANGE_S) \
+                    or not isinstance(spec["valid"], str) or not spec["valid"] \
+                    or not set(spec["valid"]) <= COLLECT_VALID:
+                raise Invalid("bad_segment_collect")
+            spec["valid"] = "".join(sorted(set(spec["valid"]), key=spec["valid"].index))
+            collects += 1
+            out.append({"collect": spec})
+        else:
+            raise Invalid("bad_segment")
+    if chars > MAX_SEGMENT_TEXT_CHARS:
+        raise Invalid("bad_segment_tts")
+    if collects > MAX_COLLECTS:
+        raise Invalid("too_many_collects")
+    return out
+
+
+def segment_kind(seg):
+    return "pause" if "pause_ms" in seg else next(iter(seg))
+
+
 def clean_text(text):
     """One line of printable text: control characters become spaces, whitespace collapsed.
     Piper synthesizes per input line, so the message must be a single line."""
     chars = [" " if (ord(c) < 32 or 0x7F <= ord(c) <= 0x9F) else c for c in text]
     return " ".join("".join(chars).split())
+
+
+def segment_response(resp, audio, tracker=None):
+    """Adds `collected` and the per-segment `segments` timings to a segment call's response."""
+    rendered = audio["segments"] if audio else []
+    if tracker is not None:
+        collected, timings = tracker.result(tracker.answered_at, rendered)
+    else:
+        collected = ""
+        timings = [dict(r, start_ms=None, end_ms=None,
+                        **({"digits": ""} if r["kind"] == "collect" else {}))
+                   for r in rendered]
+    return dict(resp, collected=collected, segments=timings)
 
 
 def error_response(req_id, outcome, error, audio=None):
@@ -345,27 +440,32 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+def synthesize_chain(engines, text, raw, engine=None):
+    """Synthesizes `text` into `raw` with the first engine of the chain that works; returns
+    the engine used."""
+    order = engines.chain(engine)
+    if not order:
+        raise RenderError("no_engine")
+    last = None
+    for used in order:
+        try:
+            engines.synthesize(used, text, raw)
+            return used
+        except RenderError as err:
+            last = err
+            log(action="engine_failed", engine=used, reason=str(err))
+    raise last
+
+
 def render(engines, text, preset, pre_silence_ms, out_path, atmosphere="none", seed="",
            engine=None):
     """Renders to out_path atomically. Returns {"sha256", "ms", "engine", "atmosphere"}.
     `engine` picks where to start in the TTS chain (default: the configured engine); a failing
     engine falls back down the chain. With an atmosphere other than `none`, the line sound
     (click, hiss bed, end click; ATMOSPHERES) is laid under the speech, seeded by `seed`."""
-    order = engines.chain(engine)
-    if not order:
-        raise RenderError("no_engine")
-    last = None
     with tempfile.TemporaryDirectory(prefix="neith-render-") as tmp:
         raw = os.path.join(tmp, "raw.wav")
-        for used in order:
-            try:
-                engines.synthesize(used, text, raw)
-                break
-            except RenderError as err:
-                last = err
-                log(action="engine_failed", engine=used, reason=str(err))
-        else:
-            raise last
+        used = synthesize_chain(engines, text, raw, engine)
         staged = os.path.join(tmp, "out.wav")
         if atmosphere == "none":
             engines.post_process(raw, preset, pre_silence_ms, staged)
@@ -382,6 +482,117 @@ def render(engines, text, preset, pre_silence_ms, out_path, atmosphere="none", s
         os.replace(out_path + ".tmp", out_path)
     return {"sha256": sha256_file(out_path), "ms": wav_ms(out_path), "engine": used,
             "atmosphere": atmosphere}
+
+
+class ClipError(Exception):
+    """An audio segment cannot be used; the message is the response error code."""
+
+
+def resolve_clip(media_dir, rel):
+    """Absolute path of `clips/<file>.wav` inside media_dir/clips, or ClipError. Symlinks
+    that leave the clips folder are refused."""
+    if not media_dir or not os.path.isdir(os.path.join(media_dir, "clips")):
+        raise ClipError("media_unavailable")
+    if not CLIP_PATH.match(rel) or ".." in rel:
+        raise ClipError("bad_segment_audio")
+    root = os.path.realpath(os.path.join(media_dir, "clips"))
+    path = os.path.realpath(os.path.join(media_dir, rel))
+    if os.path.dirname(path) != root:
+        raise ClipError("bad_segment_audio")
+    try:
+        st = os.stat(path)
+    except OSError:
+        raise ClipError("clip_not_found") from None
+    if not stat.S_ISREG(st.st_mode):
+        raise ClipError("clip_not_found")
+    if st.st_size > CLIP_MAX_BYTES:
+        raise ClipError("clip_too_large")
+    return path
+
+
+def load_clip(engines, path, tmp):
+    """int16 8 kHz mono samples of a clip. The media service already delivers telephone
+    audio (8 kHz mono 16-bit, normalized, band-limited); anything else is converted with sox
+    (format only, no level change)."""
+    try:
+        with wave.open(path, "rb") as w:
+            params = (w.getnchannels(), w.getsampwidth(), w.getframerate())
+    except (OSError, EOFError, wave.Error):
+        params = None
+    if params != (1, 2, RATE):
+        out = os.path.join(tmp, "clip-%s.wav" % secrets.token_hex(4))
+        run_tool([engines.sox, "-R", "-D", "-V1", path, "-r", str(RATE), "-c", "1", "-b", "16",
+                  "-e", "signed", out])
+        path = out
+    try:
+        rate, samples = read_wav_ints(path)
+    except (OSError, EOFError, wave.Error):
+        raise RenderError("clip: unreadable") from None
+    if rate != RATE or not samples:
+        raise RenderError("clip: bad_format")
+    return samples
+
+
+def render_segments(engines, segments, preset, pre_silence_ms, sounds_dir, name,
+                    atmosphere="none", seed="", engine=None, media_dir=None):
+    """Renders a segmented call. The whole call is laid out as one timeline (click, hiss bed,
+    pre-silence, the segments back to back, tail, end click; seeded like `render`) and cut at
+    the segment boundaries into <sounds_dir>/<name>-<i>.wav: the first file also carries the
+    pre-silence, the last one the tail. pause and collect segments are line bed only (the
+    collect window is as long as its timeout). <name>.wav holds the whole timeline; its hash
+    and length are the call's audio_sha256/audio_ms.
+    Returns {"sha256", "ms", "engine", "atmosphere", "segments": [{"kind", "audio_ms"}]}."""
+    profile = ATMOSPHERES[atmosphere]
+    parts = []
+    used_engines = []
+    with tempfile.TemporaryDirectory(prefix="neith-render-") as tmp:
+        for i, seg in enumerate(segments):
+            if "tts" in seg:
+                raw = os.path.join(tmp, f"raw-{i}.wav")
+                used_engines.append(synthesize_chain(engines, seg["tts"], raw, engine))
+                speech = os.path.join(tmp, f"speech-{i}.wav")
+                engines.post_process(raw, preset, 0, speech)
+                rate, samples = read_wav_ints(speech)
+                if rate != RATE:
+                    raise RenderError(f"post_process: rate {rate}")
+                parts.append(samples)
+            elif "audio" in seg:
+                parts.append(load_clip(engines, resolve_clip(media_dir, seg["audio"]), tmp))
+            elif "pause_ms" in seg:
+                parts.append([0] * ms_to_n(seg["pause_ms"]))
+            else:
+                parts.append([0] * (RATE * seg["collect"]["timeout_s"]))
+    pre = ms_to_n(pre_silence_ms + (profile["extra_pre_ms"] if profile else 0))
+    offsets = []
+    pos = pre
+    for samples in parts:
+        offsets.append(pos)
+        pos += len(samples)
+    end_at = pos + (ms_to_n(TAIL_MS) if profile else 0)
+    total = end_at + (CLICK_SAMPLES + ms_to_n(END_GAP_MS) if profile else 0)
+    out = bed(total, profile, seed)
+    if profile:
+        mix_into(out, click(Rng(seed, "click"), profile["click_peak"]), 0)
+        mix_into(out, click(Rng(seed, "end-click"), profile["click_peak"] * 0.7), end_at)
+    for offset, samples in zip(offsets, parts):
+        mix_into(out, [x / 32767 for x in samples], offset)
+    ints = to_ints(out)
+    cuts = [0] + offsets[1:] + [total]
+    os.makedirs(sounds_dir, exist_ok=True)
+    files = [(f"{name}-{i}.wav", ints[cuts[i]:cuts[i + 1]]) for i in range(len(parts))]
+    files.append((name + ".wav", ints))
+    for fname, samples in files:
+        path = os.path.join(sounds_dir, fname)
+        write_wav(path + ".tmp", samples)
+        os.chmod(path + ".tmp", 0o644)
+        os.replace(path + ".tmp", path)
+    whole = os.path.join(sounds_dir, name + ".wav")
+    # The engine reported is the least preferred one any tts segment needed.
+    used = max(used_engines, key=TTS_CHAIN.index) if used_engines else None
+    return {"sha256": sha256_file(whole), "ms": wav_ms(whole), "engine": used,
+            "atmosphere": atmosphere,
+            "segments": [{"kind": segment_kind(seg), "audio_ms": int(len(p) * 1000 / RATE)}
+                         for seg, p in zip(segments, parts)]}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -739,22 +950,97 @@ def registered_map(states, endpoints):
     return out
 
 
-def place_call(ami, req, sound_name, deadline, clock=time.monotonic):
+class SegmentTracker:
+    """Follows a segmented call (ADR 019): the dialplan announces each segment with the
+    UserEvent NeithSeg (Index) right before playing it; DTMF arrives as DTMFEnd events.
+    A collect window is armed from the start of its prompt (the tts segment directly before
+    it, so an early press during the question counts) or from its own start, and disarmed
+    when a later segment starts. Digits outside `valid` are ignored. Once `max_digits` valid
+    digits are in, the caller redirects the channel past the window (`neith-segs,r<next>`)."""
+
+    def __init__(self, segments):
+        self.kinds = [segment_kind(s) for s in segments]
+        self.collect = {i: s["collect"] for i, s in enumerate(segments) if "collect" in s}
+        self.digits = {i: "" for i in self.collect}
+        self.started = {}
+        self.answered_at = None
+        self.ended_at = None
+        self.complete = set()
+        self.armed = None
+        self.ignored = 0
+
+    def on_segment(self, index, now):
+        if not 0 <= index < len(self.kinds):
+            return
+        self.started.setdefault(index, now)
+        if self.armed is not None and index > self.armed:
+            self.armed = None
+        if index in self.collect and index not in self.complete:
+            self.armed = index
+        elif (index + 1 in self.collect and self.kinds[index] == "tts"
+              and index + 1 not in self.complete):
+            self.armed = index + 1
+
+    def on_digit(self, digit):
+        """Returns the segment index to redirect to when a window just completed."""
+        c = self.armed
+        if c is None or digit not in self.collect[c]["valid"]:
+            self.ignored += 1
+            return None
+        self.digits[c] += digit
+        if len(self.digits[c]) < self.collect[c]["max_digits"]:
+            return None
+        self.complete.add(c)
+        self.armed = None
+        return c + 1 if c + 1 not in self.started else None
+
+    def on_end(self, now):
+        if self.ended_at is None:
+            self.ended_at = now
+
+    def result(self, answered_at, rendered):
+        """(collected, timings): collected = digits of the first collect window; timings per
+        segment {kind, audio_ms, start_ms, end_ms} relative to answer (null: not reached),
+        collect windows also with `digits`."""
+        timings = []
+        for i, kind in enumerate(self.kinds):
+            start = self.started.get(i)
+            later = [t for j, t in self.started.items() if j > i]
+            end = min(later) if later else self.ended_at
+            item = {"kind": kind, "audio_ms": rendered[i]["audio_ms"],
+                    "start_ms": None, "end_ms": None}
+            if start is not None and answered_at is not None:
+                item["start_ms"] = max(0, int((start - answered_at) * 1000))
+                if end is not None:
+                    item["end_ms"] = max(item["start_ms"], int((end - answered_at) * 1000))
+            if i in self.collect:
+                item["digits"] = self.digits[i]
+            timings.append(item)
+        first = min(self.collect) if self.collect else None
+        return (self.digits[first] if first is not None else ""), timings
+
+
+def place_call(ami, req, sound_name, deadline, clock=time.monotonic, tracker=None):
     """Originates one call and follows it to the end. Returns (outcome, error, ring_ms,
-    talk_ms). `deadline` is a clock() value by which this function must return."""
+    talk_ms). `deadline` is a clock() value by which this function must return. With a
+    SegmentTracker the call runs the segment dialplan and feeds the tracker (also its
+    `answered_at`)."""
     chan_id = "neith-" + uuid.uuid4().hex
     start = clock()
+    variables = [("Variable", f"NEITH_FILE={sound_name}"),
+                 ("Variable", f"NEITH_ID={req['id']}"),
+                 ("Variable", f"NEITH_MAX_S={req['max_call_s']}")]
+    if tracker is not None:
+        variables.append(("Variable", f"NEITH_SEGS={len(tracker.kinds)}"))
     action_id = ami.send("Originate", [
         ("Channel", f"PJSIP/{req['endpoint']}"),
-        ("Context", "neith-call"), ("Exten", "s"), ("Priority", "1"),
+        ("Context", "neith-call" if tracker is None else "neith-segs"),
+        ("Exten", "s"), ("Priority", "1"),
         ("CallerID", f"{req['caller_id']} <100>"),
         ("Timeout", req["ring_timeout_s"] * 1000),
         ("Async", "true"),
         ("ChannelId", chan_id),
-        ("Variable", f"NEITH_FILE={sound_name}"),
-        ("Variable", f"NEITH_ID={req['id']}"),
-        ("Variable", f"NEITH_MAX_S={req['max_call_s']}"),
-    ])
+    ] + variables)
     answered_at = None
     hung_at = None
     hangup_cause = None
@@ -772,6 +1058,9 @@ def place_call(ami, req, sound_name, deadline, clock=time.monotonic):
         talk = int(((hung_at or now) - answered_at) * 1000) if answered_at is not None else 0
         log(action="call_detail", id=req["id"], reason=pending_reason, cause=hangup_cause,
             played=played, forced=forced_at is not None)
+        if tracker is not None:
+            tracker.answered_at = answered_at
+            tracker.on_end(hung_at or now)
         return result, error, int((ring_end - start) * 1000), max(0, talk)
 
     def unanswered():
@@ -841,6 +1130,24 @@ def place_call(ami, req, sound_name, deadline, clock=time.monotonic):
             answered_at = clock()
         elif event == "UserEvent" and msg.get("UserEvent") == "NeithPlayed":
             played = msg.get("Status", "")
+            if tracker is not None:
+                tracker.on_end(clock())
+        elif tracker is not None and event == "UserEvent" and msg.get("UserEvent") == "NeithSeg":
+            try:
+                tracker.on_segment(int(msg.get("Index", "")), clock())
+            except ValueError:
+                pass
+        elif tracker is not None and event == "DTMFEnd":
+            if msg.get("Direction", "Received") != "Received" or answered_at is None:
+                continue
+            target = tracker.on_digit(msg.get("Digit", ""))
+            if target is not None and channel:
+                # Enough digits: skip the rest of the collect window (or the prompt).
+                try:
+                    ami.send("Redirect", [("Channel", channel), ("Context", "neith-segs"),
+                                          ("Exten", f"r{target}"), ("Priority", "1")])
+                except AmiError:
+                    pass
         elif event == "Hangup":
             hung_at = clock()
             try:
@@ -1408,60 +1715,98 @@ class Telephony(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
     def call(self, req, received):
         deadline = received + req["ring_timeout_s"] + req["max_call_s"] + DEADLINE_SLACK_S
+        segments = req.get("segments")
         base = {"id": req["id"], "delivery_id": req["delivery_id"], "endpoint": req["endpoint"],
-                "preset": req["preset"], "atmosphere": req["atmosphere"],
-                "chars": len(req["text"])}
+                "preset": req["preset"], "atmosphere": req["atmosphere"]}
+        if segments is None:
+            base["chars"] = len(req["text"])
+        else:
+            base["chars"] = sum(len(s["tts"]) for s in segments if "tts" in s)
+            base["segments"] = len(segments)
         cleanup_sounds(self.config.sounds_dir)
         sound = os.path.join(self.config.sounds_dir, req["delivery_id"] + ".wav")
         try:
-            audio = render(self.engines, req["text"], req["preset"], req["pre_silence_ms"],
-                           sound, atmosphere=req["atmosphere"], seed=req["id"],
-                           engine=req["engine"])
+            if segments is None:
+                audio = render(self.engines, req["text"], req["preset"], req["pre_silence_ms"],
+                               sound, atmosphere=req["atmosphere"], seed=req["id"],
+                               engine=req["engine"])
+            else:
+                audio = render_segments(self.engines, segments, req["preset"],
+                                        req["pre_silence_ms"], self.config.sounds_dir,
+                                        req["delivery_id"], atmosphere=req["atmosphere"],
+                                        seed=req["id"], engine=req["engine"],
+                                        media_dir=getattr(self.config, "media_dir", None))
+        except ClipError as err:
+            log(action="call", **base, outcome="invalid", error=str(err))
+            return segment_response(error_response(req["id"], "invalid", str(err)), None)
         except RenderError as err:
             log(action="call", **base, outcome="failed", error="render_failed",
                 reason=str(err))
-            return error_response(req["id"], "failed", "render_failed")
+            resp = error_response(req["id"], "failed", "render_failed")
+            return resp if segments is None else segment_response(resp, None)
         if audio["ms"] > req["max_call_s"] * 1000:
             log(action="call", **base, outcome="invalid", error="audio_too_long",
                 audio_ms=audio["ms"])
-            return error_response(req["id"], "invalid", "audio_too_long", audio)
+            return self._with_segments(
+                error_response(req["id"], "invalid", "audio_too_long", audio), audio)
         # Wait for the line only while the whole call still fits in the deadline.
         wait = deadline - (req["ring_timeout_s"] + req["max_call_s"] + 2) - time.monotonic()
         if not self.line.acquire(timeout=max(0.0, wait)):
             log(action="call", **base, outcome="unavailable", error="line_busy")
-            return error_response(req["id"], "unavailable", "line_busy", audio)
+            return self._with_segments(
+                error_response(req["id"], "unavailable", "line_busy", audio), audio)
         try:
             resp = self._call_locked(req, audio, deadline)
         finally:
             self.line.release()
+        extra = {}
+        if segments is not None:
+            extra = {"collected_count": len(resp["collected"]),
+                     "reached": sum(1 for t in resp["segments"] if t["start_ms"] is not None)}
         log(action="call", **base, outcome=resp["outcome"], error=resp["error"],
             ring_ms=resp["ring_ms"], talk_ms=resp["talk_ms"], audio_ms=audio["ms"],
-            engine=audio["engine"])
+            engine=audio["engine"], **extra)
         return resp
+
+    @staticmethod
+    def _with_segments(resp, audio, tracker=None):
+        """Segment requests get `collected` and `segments`; plain text requests stay as
+        they were (no new keys)."""
+        if "segments" not in audio:
+            return resp
+        return segment_response(resp, audio, tracker)
 
     def _call_locked(self, req, audio, deadline):
         if self.inbound and req["endpoint"] in self.inbound.active_endpoints():
             # The owner is speaking to Neith on that line right now: nothing was heard,
             # retry later (pre-message, like every `unavailable`).
-            return error_response(req["id"], "unavailable", "line_busy", audio)
+            return self._with_segments(
+                error_response(req["id"], "unavailable", "line_busy", audio), audio)
         ami = None
+        tracker = SegmentTracker(req["segments"]) if "segments" in audio else None
         try:
             try:
                 ami = self.ami_factory()
                 states = ami.endpoint_states()
             except AmiError:
-                return error_response(req["id"], "unavailable", "ami_unavailable", audio)
+                return self._with_segments(
+                    error_response(req["id"], "unavailable", "ami_unavailable", audio), audio)
             if not registered_map(states, self.config.endpoints).get(req["endpoint"]):
-                return error_response(req["id"], "unavailable", "endpoint_unregistered", audio)
+                return self._with_segments(
+                    error_response(req["id"], "unavailable", "endpoint_unregistered", audio),
+                    audio)
             sound_name = "neith/" + req["delivery_id"]
             try:
-                outcome, error, ring_ms, talk_ms = place_call(ami, req, sound_name, deadline)
+                outcome, error, ring_ms, talk_ms = place_call(ami, req, sound_name, deadline,
+                                                              tracker=tracker)
             except AmiError:
-                return error_response(req["id"], "failed", "ami_lost", audio)
-            return {"id": req["id"], "outcome": outcome, "ring_ms": ring_ms,
-                    "talk_ms": talk_ms, "audio_sha256": audio["sha256"],
-                    "audio_ms": audio["ms"], "engine": audio["engine"],
-                    "atmosphere": audio["atmosphere"], "error": error}
+                return self._with_segments(
+                    error_response(req["id"], "failed", "ami_lost", audio), audio, tracker)
+            return self._with_segments(
+                {"id": req["id"], "outcome": outcome, "ring_ms": ring_ms,
+                 "talk_ms": talk_ms, "audio_sha256": audio["sha256"],
+                 "audio_ms": audio["ms"], "engine": audio["engine"],
+                 "atmosphere": audio["atmosphere"], "error": error}, audio, tracker)
         finally:
             if ami is not None:
                 ami.close()
@@ -1512,7 +1857,8 @@ def serve(args):
     signal.signal(signal.SIGINT, stop)
     log(action="start", socket=args.socket, endpoints=args.endpoints,
         engine=engines.primary(), chain=engines.chain(), ami_port=args.ami_port,
-        recordings=bool(args.recordings_dir), inbound_max_s=args.inbound_max_s,
+        recordings=bool(args.recordings_dir), media=bool(args.media_dir),
+        inbound_max_s=args.inbound_max_s,
         inbound_atmosphere=args.inbound_atmosphere)
     server.start_inbound()
     try:
@@ -1564,12 +1910,17 @@ def main(argv=None):
     s.add_argument("--spool-dir", default="/var/spool/neith-in")
     s.add_argument("--inbound-max-s", type=int, default=INBOUND_DEFAULT_MAX_S)
     s.add_argument("--inbound-atmosphere", choices=sorted(ATMOSPHERES), default="line")
+    s.add_argument("--media-dir", default=None,
+                   help="media root (read-only); audio segments play <media-dir>/clips/*.wav")
     engine_args(s)
 
     r = sub.add_parser("render", help="render one message to a WAV file")
     r.add_argument("--preset", required=True, choices=sorted(PRESETS))
     r.add_argument("--text", default=None)
     r.add_argument("--text-file", default=None)
+    r.add_argument("--segments", default=None,
+                   help="JSON segment list (ADR 019): writes OUT plus OUT-<i>.wav per segment")
+    r.add_argument("--media-dir", default=None, help="media root for audio segments")
     r.add_argument("--pre-silence-ms", type=int, default=DEFAULTS["pre_silence_ms"])
     r.add_argument("--engine", choices=("auto",) + TTS_CHAIN, default="auto")
     r.add_argument("--atmosphere", choices=sorted(ATMOSPHERES), default="none")
@@ -1584,7 +1935,9 @@ def main(argv=None):
     c = sub.add_parser("call", help="send one call request (lab / owner smoke test)")
     c.add_argument("--socket", required=True)
     c.add_argument("--endpoint", required=True)
-    c.add_argument("--text", required=True)
+    what = c.add_mutually_exclusive_group(required=True)
+    what.add_argument("--text")
+    what.add_argument("--segments", help="JSON list of segments (ADR 019)")
     c.add_argument("--preset", default="robot-1")
     c.add_argument("--pre-silence-ms", type=int, default=DEFAULTS["pre_silence_ms"])
     c.add_argument("--ring-timeout-s", type=int, default=DEFAULTS["ring_timeout_s"])
@@ -1608,6 +1961,22 @@ def main(argv=None):
         args.ami_secret = os.environ.get("NEITH_AMI_SECRET", "")
         args.socket = os.path.abspath(args.socket)
         return serve(args)
+    if args.command == "render" and args.segments is not None:
+        try:
+            segments = validate_segments(json.loads(args.segments))
+        except (ValueError, Invalid) as err:
+            parser.error(f"bad segments: {err}")
+        engines = make_engines(args)
+        engine = None if args.engine == "auto" else args.engine
+        out = os.path.abspath(args.out)
+        if not out.endswith(".wav"):
+            parser.error("--out must end in .wav")
+        info = render_segments(engines, segments, args.preset, args.pre_silence_ms,
+                               os.path.dirname(out), os.path.basename(out)[:-4],
+                               atmosphere=args.atmosphere, seed=args.seed, engine=engine,
+                               media_dir=args.media_dir)
+        print(json.dumps(info))
+        return 0
     if args.command == "render":
         text = args.text
         if args.text_file:
@@ -1633,6 +2002,9 @@ def main(argv=None):
                "endpoint": args.endpoint, "caller_id": "NEITH", "text": args.text,
                "preset": args.preset, "pre_silence_ms": args.pre_silence_ms,
                "ring_timeout_s": args.ring_timeout_s, "max_call_s": args.max_call_s}
+        if args.segments is not None:
+            del req["text"]
+            req["segments"] = json.loads(args.segments)
         if args.atmosphere:
             req["atmosphere"] = args.atmosphere
         if args.engine:

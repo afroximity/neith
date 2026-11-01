@@ -5,6 +5,7 @@
 # only. The core talks to the daemon through var/run/telephony.sock (mode 0600, NEITH_UID).
 # Inbound recordings (extension 700) land in var/recordings/<YYYY-MM>/ (ADR 011); calls in
 # progress are spooled in the `incoming` volume, so a restart mid-call loses nothing.
+# var/media is mounted read-only: segmented calls play clips from var/media/clips (ADR 019).
 # Stop the spike first (deploy/pbx-spike): both want 10.10.10.1:5060 and 127.0.0.1:5038.
 name: neith-telephony
 services:
@@ -34,6 +35,7 @@ services:
     volumes:
       - ../../var/run:/run/neith
       - ../../var/recordings:/recordings
+      - ../../var/media:/media:ro
       - astdb:/var/lib/neith-astdb
       - incoming:/var/spool/neith-in
     stop_grace_period: 5s

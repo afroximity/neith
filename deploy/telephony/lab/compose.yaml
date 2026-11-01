@@ -25,6 +25,7 @@ services:
     volumes:
       - "${LAB_RUN_DIR:?}:/run/neith"
       - "${LAB_STORE_DIR:?}:/recordings"
+      - "${LAB_MEDIA_DIR:?}:/media:ro"
     stop_grace_period: 3s
   softphone:
     build: .
