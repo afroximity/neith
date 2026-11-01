@@ -7,11 +7,10 @@ use chrono::{DateTime, TimeDelta, Utc};
 use neith_contracts::*;
 use neith_core::{
     inbound::{self, roll, rolled_time},
-    model::FakeJson,
     stt::{self, SpeechToText},
     CallDefaults, Core, Registry, RuntimeConfig, VirtualClock, SCHEMA_VERSION,
 };
-use neith_providers::{ComposeRequest, Composed, Disabled, Provider, ProviderError};
+use neith_providers::{ComposeRequest, Composed, Disabled, Fake, Provider, ProviderError};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
@@ -308,7 +307,7 @@ fn phone_message_becomes_a_deferred_reply_on_the_chosen_instrument() {
             &json!("disposition")
         )
     );
-    let provider = Capture::new(FakeJson::new(reply(
+    let provider = Capture::new(Fake::with_json(reply(
         "printer-private",
         "hours",
         "Kapı hep açıktı.",
@@ -402,7 +401,7 @@ fn key_zero_only_remembers() {
         (&row["state"], &row["decision"]),
         (&json!("suppressed"), &json!("remember_only"))
     );
-    let provider = Capture::new(FakeJson::new(reply("printer-private", "soon", "x")));
+    let provider = Capture::new(Fake::with_json(reply("printer-private", "soon", "x")));
     assert!(env
         .core
         .dispose(&env.registry, &provider)
@@ -427,7 +426,7 @@ fn key_nine_gets_a_reply_even_when_the_model_says_none() {
     let mut env = Env::new(three_instruments, |c| c.disposition.silence_p = 1.0);
     env.leave("rec-9", "9", local(0, 11, 50), false);
     let id = env.intake(&stt::Fake::new(SENTINEL));
-    let provider = Capture::new(FakeJson::new(reply("none", "tomorrow", "")));
+    let provider = Capture::new(Fake::with_json(reply("none", "tomorrow", "")));
     let d = env.core.dispose(&env.registry, &provider).unwrap().unwrap();
     assert_eq!(
         (
@@ -479,7 +478,7 @@ fn key_nine_caps_a_late_delay_at_the_next_allowed_window() {
         .core
         .dispose(
             &env.registry,
-            &FakeJson::new(reply("printer-private", "tomorrow", "Yarın değil.")),
+            &Fake::with_json(reply("printer-private", "tomorrow", "Yarın değil.")),
         )
         .unwrap()
         .unwrap();
@@ -504,7 +503,7 @@ fn quiet_hours_hold_a_call_reply_until_they_end() {
         .core
         .dispose(
             &env.registry,
-            &FakeJson::new(reply("lab-1", "soon", "Uyumadın.")),
+            &Fake::with_json(reply("lab-1", "soon", "Uyumadın.")),
         )
         .unwrap()
         .unwrap();
@@ -547,7 +546,7 @@ fn dice_are_deterministic_per_seed_and_explained() {
     let mut env = Env::new(three_instruments, |_| {});
     env.leave("rec-d", "", local(0, 11, 0), false);
     let id = env.intake(&stt::Fake::new(SENTINEL));
-    let model = FakeJson::new(reply("printer-private", "soon", "Bir."));
+    let model = Fake::with_json(reply("printer-private", "soon", "Bir."));
     let d = env.core.dispose(&env.registry, &model).unwrap().unwrap();
     let dice = env.dice(&id);
     let r = roll(SALT.as_bytes(), &id);
@@ -578,7 +577,7 @@ fn silence_dice_and_late_echo() {
         .core
         .dispose(
             &env.registry,
-            &FakeJson::new(reply("printer-private", "soon", "x")),
+            &Fake::with_json(reply("printer-private", "soon", "x")),
         )
         .unwrap()
         .unwrap();
@@ -648,7 +647,7 @@ fn model_unavailable_falls_back_to_a_plain_print() {
         .core
         .dispose(
             &env.registry,
-            &FakeJson::new(reply("printer-public", "soon", "x")),
+            &Fake::with_json(reply("printer-public", "soon", "x")),
         )
         .unwrap()
         .unwrap();
@@ -679,7 +678,7 @@ fn single_printer_with_channel_classes_receives_private_phone_replies() {
         .core
         .dispose(
             &env.registry,
-            &FakeJson::new(reply("printer-1", "soon", "Tek kâğıt.")),
+            &Fake::with_json(reply("printer-1", "soon", "Tek kâğıt.")),
         )
         .unwrap()
         .unwrap();
@@ -720,7 +719,7 @@ fn without_a_private_class_nothing_is_offered() {
     );
     env.leave("rec-1", "9", local(0, 11, 0), false);
     let id = env.intake(&stt::Fake::new(SENTINEL));
-    let provider = Capture::new(FakeJson::new(reply("printer-1", "soon", "x")));
+    let provider = Capture::new(Fake::with_json(reply("printer-1", "soon", "x")));
     let d = env.core.dispose(&env.registry, &provider).unwrap().unwrap();
     assert_eq!(d["decision"], "no_offered_instrument");
     assert!(provider.facts().is_empty());
@@ -733,7 +732,7 @@ fn recordings_list_and_delete() {
     env.leave("rec-a", "", local(0, 11, 0), false);
     let a = env.intake(&stt::Fake::new(SENTINEL));
     env.core
-        .dispose(&env.registry, &FakeJson::new(reply("none", "soon", "")))
+        .dispose(&env.registry, &Fake::with_json(reply("none", "soon", "")))
         .unwrap();
     env.leave("rec-b", "", local(0, 11, 30), true);
     let b = env.intake(&stt::Fake::new(SENTINEL));
@@ -844,7 +843,7 @@ fn stt_retries_then_gives_up_and_disabled_skips() {
         .unwrap();
     assert!(body.contains(inbound::NO_WORDS));
     // Keys still count: key 9 is answered without words.
-    let provider = Capture::new(FakeJson::new(reply(
+    let provider = Capture::new(Fake::with_json(reply(
         "printer-private",
         "soon",
         "Sesin gelmedi.",

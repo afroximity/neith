@@ -95,6 +95,7 @@ fn run() -> Result<()> {
     }
     let schedule = runtime.describe();
     let socket = runtime.provider.socket.clone();
+    let http_provider = runtime.provider.clone();
     let timezone = runtime.timezone.name().to_owned();
     let call_runtime = runtime.clone();
     let inbound_runtime = runtime.clone();
@@ -104,8 +105,16 @@ fn run() -> Result<()> {
     core.set_recordings_dir(recordings.clone());
     match command {
         "run" => {
-            let connector = neith_providers::build(&provider, &socket)
-                .map_err(|_| anyhow::anyhow!("unknown provider connector"))?;
+            let http = match (&http_provider.base_url, &http_provider.model) {
+                (Some(base_url), Some(model)) => {
+                    let mut c = neith_providers::OpenAiCompatibleConfig::new(base_url, model);
+                    c.api_key_env = http_provider.api_key_env.clone();
+                    Some(c)
+                }
+                _ => None,
+            };
+            let connector = neith_providers::build_connector(&provider, &socket, http.as_ref())
+                .map_err(|e| anyhow::anyhow!("provider connector: {e}"))?;
             // Coordinates are never logged; missing ones disable weather.
             let mut weather = WeatherWorker::from_env(&db, &timezone)?;
             println!(
