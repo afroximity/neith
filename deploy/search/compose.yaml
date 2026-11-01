@@ -1,0 +1,64 @@
+# Neith search and fetch service (ADR 017). Run from the repo root:
+#   docker compose --env-file .env -f deploy/search/compose.yaml up -d --build
+# Serves var/run/search.sock (mode 0600, owned by NEITH_UID). No ports are published: SearXNG is
+# reachable only from the daemon on this project's network. Both use outbound internet (SearXNG
+# for its search engines, the daemon for page fetches through its address guard and for an
+# optional http-api search backend).
+name: neith-search
+services:
+  searxng:
+    # searxng/searxng 2026.10.28-c360868e5 (multi-arch index digest). Upgrade: pick a newer tag,
+    # pull it, pin the new digest here, re-run the live smoke search (README).
+    image: searxng/searxng@sha256:268a4b460136dcefc8f2e896b6098ba3f770c8218dbbddcb86811b06b06816f1
+    restart: unless-stopped
+    user: "977:977"  # the image's searxng user; nothing runs as root
+    environment:
+      SEARXNG_SETTINGS_PATH: /neith/settings.yml
+      SEARXNG_PORT: "8080"
+    # The image refuses to start with its placeholder secret. A fresh random one per start is
+    # enough: it only signs preference cookies and image-proxy URLs, neither used here.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - SEARXNG_SECRET="$$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" exec /usr/local/searxng/entrypoint.sh
+    volumes:
+      - ./searxng/settings.yml:/neith/settings.yml:ro
+    read_only: true
+    tmpfs:
+      - /etc/searxng:uid=977,gid=977,mode=0700
+      - /var/cache/searxng:uid=977,gid=977,mode=0700
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 5s
+  search:
+    build: .
+    image: neith-search:latest
+    restart: unless-stopped
+    user: "${NEITH_UID:?set in .env}:${NEITH_GID:?set in .env}"
+    depends_on: [searxng]
+    environment:
+      NEITH_SEARCH_BACKEND: "${NEITH_SEARCH_BACKEND:-searxng}"
+      NEITH_SEARCH_FALLBACK: "${NEITH_SEARCH_FALLBACK:-}"
+      NEITH_SEARCH_LANGUAGE: "${NEITH_SEARCH_LANGUAGE:-tr}"
+      NEITH_SEARCH_TIMEOUT_S: "${NEITH_SEARCH_TIMEOUT_S:-12}"
+      NEITH_SEARCH_SEARXNG_URL: "http://searxng:8080"
+      NEITH_SEARCH_HTTP_URL: "${NEITH_SEARCH_HTTP_URL:-}"
+      NEITH_SEARCH_HTTP_BODY: "${NEITH_SEARCH_HTTP_BODY:-}"
+      NEITH_SEARCH_HTTP_HEADERS: "${NEITH_SEARCH_HTTP_HEADERS:-}"
+      NEITH_SEARCH_HTTP_RESULTS: "${NEITH_SEARCH_HTTP_RESULTS:-}"
+      NEITH_SEARCH_HTTP_FIELDS: "${NEITH_SEARCH_HTTP_FIELDS:-}"
+      NEITH_SEARCH_HTTP_NAME: "${NEITH_SEARCH_HTTP_NAME:-}"
+      NEITH_SEARCH_API_KEY: "${NEITH_SEARCH_API_KEY:-}"
+      NEITH_SEARCH_FETCH_TIMEOUT_S: "${NEITH_SEARCH_FETCH_TIMEOUT_S:-15}"
+      NEITH_SEARCH_FETCH_MAX_BYTES: "${NEITH_SEARCH_FETCH_MAX_BYTES:-2097152}"
+      NEITH_SEARCH_FETCH_PORTS: "${NEITH_SEARCH_FETCH_PORTS:-80,443}"
+      NEITH_SEARCH_FETCH_DENY: "${NEITH_SEARCH_FETCH_DENY:-}"
+      NEITH_SEARCH_ROBOTS: "${NEITH_SEARCH_ROBOTS:-1}"
+    volumes:
+      - ../../var/run:/run/neith
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 5s
