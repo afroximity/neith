@@ -114,3 +114,9 @@ Owner asked for a large batch with subagents. Specs written first (`docs/tasks/m
 - Owner merged M4 and M5 (hardware already present). Agent T built `deploy/telephony/` from the spike (ADR 009); agent C the core call channel (ADR 010). Both merged cleanly; `make check` 151 tests.
 - Live: `scripts/init.sh` added `NEITH_AMI_SECRET`/`NEITH_LAB_SIP_PASSWORD` to `.env`; spike stopped; telephony service up, `health` → `ht802-1` registered, engine piper; `phone-1` added to `config/instruments.toml`; stack rebuilt; `probe phone-1` ready. `machinectl call phone-1 … --urgent --wait 120` → answered (ring 2363 ms, talk 6408 ms, audio 6109 ms). Delivery disabled again.
 - Owner decisions: async inbound (hang-up ends the message, `#` optional, keys `9`/`0`), no live conversation, keep raw recorded audio; music-by-phone idea in the behaviour backlog.
+
+## 2026-11-01 — Phone batch 2 merged and live
+
+- Four agents (T2 telephony inbound/atmosphere/TTS chain, S STT service, P structured output + openai-compatible + persona, C2 core inbound/disposition/dice/roles). Owner directive: vendor-neutral wording and pluggable local/cloud connectors for model, STT and TTS (memory + vision updated).
+- Integration: core `model.rs` shim replaced by `Output::Json`; `build_connector` with `[provider] base_url/model/api_key_env`; gateway unit restarted for schema support. `make check` 202 tests; acceptance two passes.
+- Live: `init.sh` created `var/recordings`; STT (`neith-stt`, CPU, `large-v3-turbo`), telephony and core rebuilt; HT802 FXS1 Off-hook Auto Dial `P71=700`, delay `P4045=0` (found in the device UI's `app.*.js`, written via `api.values.post`, verified, registration intact).
