@@ -486,7 +486,7 @@ fn schema_three_database_migrates_to_current_and_keeps_rows() {
             .unwrap(),
         SCHEMA_VERSION
     );
-    assert_eq!(SCHEMA_VERSION, 5);
+    assert_eq!(SCHEMA_VERSION, 6);
     assert_eq!(
         db.query_row("SELECT count(*) FROM fingerprints", [], |r| r
             .get::<_, i64>(0))

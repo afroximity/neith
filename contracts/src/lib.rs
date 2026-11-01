@@ -181,6 +181,15 @@ pub struct CallIntent {
     pub pre_silence_ms: u32,
     pub ring_timeout_s: u32,
     pub max_call_s: u32,
+    /// Immersion profile of the call (`none`, `line`, `old-line`, `ominous`; the
+    /// daemon decides which exist). Omitted when unset, so older payloads stay
+    /// byte-identical (ADR 014).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atmosphere: Option<String>,
+    /// Text-to-speech engine the daemon should try first (e.g. `piper`); unset
+    /// leaves the choice to the daemon's configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
 }
 impl CallIntent {
     pub const MEDIA_TYPE: &'static str = "application/vnd.neith.call+json";
@@ -208,6 +217,14 @@ impl CallIntent {
             "call text contains control characters"
         );
         ensure!(Self::valid_preset(&self.preset), "invalid call preset");
+        ensure!(
+            self.atmosphere.as_deref().is_none_or(Self::valid_preset),
+            "invalid call atmosphere"
+        );
+        ensure!(
+            self.engine.as_deref().is_none_or(Self::valid_preset),
+            "invalid call engine"
+        );
         ensure!(
             Self::PRE_SILENCE_MS.contains(&self.pre_silence_ms),
             "pre_silence_ms must be 0..=5000"
@@ -416,8 +433,25 @@ mod tests {
             pre_silence_ms: 1200,
             ring_timeout_s: 30,
             max_call_s: 90,
+            atmosphere: None,
+            engine: None,
         };
         intent.validate().unwrap();
+        assert!(!serde_json::to_string(&intent)
+            .unwrap()
+            .contains("atmosphere"));
+        let with = CallIntent {
+            atmosphere: Some("old-line".into()),
+            engine: Some("piper".into()),
+            ..intent.clone()
+        };
+        with.validate().unwrap();
+        assert!(CallIntent {
+            atmosphere: Some("Old Line".into()),
+            ..intent.clone()
+        }
+        .validate()
+        .is_err());
         for bad in [
             CallIntent {
                 text: " ".into(),

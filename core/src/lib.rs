@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 use uuid::Uuid;
@@ -16,16 +16,19 @@ pub mod clock;
 pub mod config;
 pub mod dashboard;
 pub mod demo;
+pub mod inbound;
 pub mod instruments;
 pub mod memory;
+pub mod model;
 pub mod policy;
 pub mod simulate;
+pub mod stt;
 pub mod weather;
 pub use behaviour::Composition;
 pub use clock::{Clock, VirtualClock};
 pub use config::RuntimeConfig;
 pub use demo::{preview, PreviewOutcome, Scenario};
-pub use instruments::{Instrument, Limits, Registry};
+pub use instruments::{CallDefaults, Instrument, Limits, Registry};
 pub use policy::{Check, PolicyDecision, Verdict};
 fn unavailable_reason(class: ChannelClass) -> &'static str {
     match class {
@@ -104,9 +107,7 @@ fn routed(
         }
         Verdict::Speak { channel_class } => {
             let target = match target {
-                Some(id) => registry
-                    .get(id)
-                    .filter(|i| i.channel_class == channel_class),
+                Some(id) => registry.get(id).filter(|i| i.serves(channel_class)),
                 None => registry.route(channel_class),
             };
             let detail = target.map_or(unavailable_reason(channel_class), |i| i.id.as_str());
@@ -272,7 +273,7 @@ enum Claimed {
 }
 
 /// Database schema written and accepted by this binary (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 const HOUR: i64 = 3_600;
 const DAY: i64 = 86_400;
 
@@ -401,6 +402,8 @@ pub struct Core {
     /// Instruments holding a due job back on budget, with the binding window; the
     /// `budget_wait` line is logged only when an instrument enters this map.
     budget_waits: HashMap<String, &'static str>,
+    /// Root of the phone recordings (ADR 014); `var/recordings` by default.
+    recordings: PathBuf,
 }
 impl Core {
     /// Opens with `RuntimeConfig::unrestricted()` (M0/M1 intake: no quiet hours,
@@ -447,6 +450,9 @@ impl Core {
         if version < 5 {
             tx.execute_batch(include_str!("../migrations/005_behaviour.sql"))?;
         }
+        if version < 6 {
+            tx.execute_batch(include_str!("../migrations/006_recordings.sql"))?;
+        }
         tx.commit()?;
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
         Ok(Self {
@@ -455,6 +461,7 @@ impl Core {
             clock: Clock::default(),
             config,
             budget_waits: HashMap::new(),
+            recordings: PathBuf::from("var/recordings"),
         })
     }
     pub fn now(&self) -> DateTime<Utc> {
@@ -637,16 +644,23 @@ impl Core {
             }
         }
         self.budget_waits = waits;
+        // A phone reply by call never rings in quiet hours, even when a budget
+        // wait or a retry pushed it there (ADR 014); it waits for quiet_end.
+        let quiet = self.config.is_quiet(now);
         let row: Option<(String, String, String, u32)> = {
             let mut stmt = tx.prepare(&format!(
-                "SELECT event_id,request,instrument,(SELECT count(*) FROM attempts a WHERE a.event_id=e.event_id) \
+                "SELECT event_id,request,instrument,(SELECT count(*) FROM attempts a WHERE a.event_id=e.event_id),behaviour \
                  FROM events e WHERE {DUE} ORDER BY rowid"
             ))?;
             let mut rows = stmt.query([now.timestamp()])?;
             let mut found = None;
             while let Some(r) = rows.next()? {
                 let instrument: String = r.get(2)?;
-                if !held.contains(&instrument) && lane.admits(registry, &instrument) {
+                let quiet_call = quiet
+                    && r.get::<_, Option<String>>(4)?.as_deref() == Some(inbound::PHONE_REPLY)
+                    && registry.get(&instrument).is_some_and(Instrument::is_call);
+                if !quiet_call && !held.contains(&instrument) && lane.admits(registry, &instrument)
+                {
                     found = Some((r.get(0)?, r.get(1)?, instrument, r.get(3)?));
                     break;
                 }
@@ -943,7 +957,12 @@ impl Core {
             )?;
         }
         if memory::retention_due(&tx, &self.config, now)? {
-            out.retention = Some(memory::retention_pass(&tx, &self.config, now)?);
+            let mut counts = memory::retention_pass(&tx, &self.config, now)?;
+            let deleted = inbound::retention(&tx, &self.recordings, &self.config, now)?;
+            if counts.is_object() {
+                counts["recordings_deleted"] = json!(deleted);
+            }
+            out.retention = Some(counts);
         }
         let rows: Vec<(String, String)> = tx
             .prepare(
@@ -1054,6 +1073,7 @@ impl Core {
         let episodes = memory::episodes_of(&self.conn, event_id)?;
         let referenced_episodes = memory::episodes_by_id(&self.conn, &referenced)?;
         let provider_calls = behaviour::provider_calls_of(&self.conn, event_id)?;
+        let recording = self.recording_of(event_id)?;
         Ok(Some(json!({
             "event": {"event_id":event.event_id,"event_type":event.event_type,"source":event.source,
                       "created_at":event.created_at,"thread_id":event.thread_id,"privacy":event.privacy,
@@ -1063,7 +1083,7 @@ impl Core {
             "policy": parse(policy)?, "fingerprints": fingerprints, "audit": audit,
             "attempts": attempts, "receipt": parse(receipt)?, "memory": parse(memory)?,
             "episodes": episodes, "referenced_episodes": referenced_episodes,
-            "provider_calls": provider_calls,
+            "provider_calls": provider_calls, "recording": recording,
         })))
     }
     pub fn pause(&mut self, paused: bool) -> Result<()> {
@@ -1246,6 +1266,7 @@ impl Core {
             let b = budget(&self.conn, i, now)?;
             let limits = i.limits();
             instruments.push(json!({"id":i.id,"physical":i.physical(),"delivery_enabled":enabled,
+                "channel_classes":i.classes().iter().map(|c| c.as_str()).collect::<Vec<_>>(),"role":i.role(),
                 "budget":{"per_hour":limits.map(|l| l.per_hour),"per_day":limits.map(|l| l.per_day),
                           "used_hour":b.used_hour,"used_day":b.used_day,"next_slot_at":b.blocked.map(|(_, s)| s)}}));
             let reason = if !enabled {
@@ -1269,7 +1290,8 @@ impl Core {
                        decision: &str,
                        instrument: Option<&str>,
                        next: Option<i64>,
-                       composing: bool| {
+                       composing: bool,
+                       attempts: i64| {
             if state != "pending" {
                 return None;
             }
@@ -1279,6 +1301,9 @@ impl Core {
             if decision == policy::DEFERRED {
                 return Some("quiet_hours");
             }
+            if decision == inbound::AWAITING {
+                return Some("disposition");
+            }
             if composing {
                 return Some("compose");
             }
@@ -1287,7 +1312,11 @@ impl Core {
                 return gate;
             }
             if next.is_some_and(|t| t > now.timestamp()) {
-                return Some("retry_backoff");
+                return Some(if decision == inbound::SCHEDULED && attempts == 0 {
+                    "scheduled"
+                } else {
+                    "retry_backoff"
+                });
             }
             gate
         };
@@ -1299,7 +1328,8 @@ impl Core {
             let decision = r.get::<_, String>(2)?;
             let behaviour = r.get::<_, Option<String>>(8)?;
             let composing = r.get::<_, bool>(9)?;
-            let waiting = waiting(&state, &decision, instrument.as_deref(), next, composing);
+            let attempts = r.get::<_, i64>(4)?;
+            let waiting = waiting(&state, &decision, instrument.as_deref(), next, composing, attempts);
             Ok(json!({"event_id":r.get::<_,String>(0)?,"state":state,"decision":decision,"instrument":instrument,"attempts":r.get::<_,i64>(4)?,"last_error":r.get::<_,Option<String>>(5)?,"next_attempt_at":next,"dispatch_started":r.get::<_,Option<String>>(7)?,"behaviour":behaviour,"waiting":waiting,"ack":r.get::<_,Option<String>>(10)?}))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         let memory: i64 = self
@@ -1316,11 +1346,17 @@ impl Core {
                 |r| r.get(0),
             )
             .optional()?;
+        let recordings: (i64, i64) = self.conn.query_row(
+            "SELECT count(*), count(*) FILTER (WHERE stt_state='pending' AND deleted_at IS NULL) FROM recordings WHERE deleted_at IS NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         let mut schedule = self.config.describe();
         schedule["quiet_now"] = json!(self.config.is_quiet(now));
         schedule["heartbeat_next_due"] = json!(heartbeat_due.and_then(|v| v.parse::<i64>().ok()));
         Ok(
             json!({"paused":paused,"schedule":schedule,"instruments":instruments,"events":rows,"memory_records":memory,"episodes":episodes,
+                   "recordings":{"stored":recordings.0,"awaiting_transcription":recordings.1},
                    "weather":weather::facts(&self.conn, &self.config, now)?}),
         )
     }

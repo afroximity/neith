@@ -6,6 +6,9 @@
 //! the `speech` driver plus the endpoint and caller ID from config; the daemon
 //! renders the audio, places the call and answers with its outcome. The probe
 //! sends `{"op":"health"}`. Nothing here logs or returns the spoken text.
+//!
+//! Inbound (ADR 014): [`inbox`] asks `{"op":"inbox"}` for completed recordings
+//! not yet acknowledged, [`ack`] acknowledges one by ID.
 use anyhow::{ensure, Result};
 use chrono::Utc;
 use neith_contracts::{call_codes as code, *};
@@ -14,13 +17,17 @@ use std::{
     collections::BTreeMap,
     io::{ErrorKind, Read, Write},
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 
 /// Largest response line accepted from the daemon.
 const MAX_RESPONSE_BYTES: usize = 8192;
+/// Largest inbox response line (at most 20 recording metadata objects).
+const MAX_INBOX_BYTES: usize = 65_536;
+/// Deadline of an inbox or ack exchange.
+pub const INBOX_TIMEOUT: Duration = Duration::from_secs(5);
 /// The daemon promises an answer within `ring_timeout_s + max_call_s + DAEMON_SLACK`.
 const DAEMON_SLACK: Duration = Duration::from_secs(10);
 /// Extra time the client waits beyond the daemon's promise.
@@ -48,6 +55,12 @@ pub struct CallRequest {
     pub pre_silence_ms: u32,
     pub ring_timeout_s: u32,
     pub max_call_s: u32,
+    /// Immersion profile (ADR 014); omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atmosphere: Option<String>,
+    /// Preferred text-to-speech engine; omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
 }
 /// One call response line. Unknown fields are ignored for forward compatibility.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -72,6 +85,149 @@ struct HealthResponse {
     registered: BTreeMap<String, bool>,
     #[serde(default)]
     engine: Option<String>,
+}
+
+/// Metadata of one completed inbound recording (spec interface 1). The audio
+/// itself stays in the recordings directory; unknown fields are ignored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordingMeta {
+    pub id: String,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub ended_at: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    /// DTMF digits pressed during the call, in order (e.g. `"9"`, `"0#"`).
+    #[serde(default)]
+    pub keys: String,
+    /// `caller`, `timeout` or `neith`.
+    #[serde(default)]
+    pub hangup_by: Option<String>,
+    #[serde(default)]
+    pub audio_sha256: Option<String>,
+    /// Less than 0.5 s of speech energy.
+    #[serde(default)]
+    pub empty: bool,
+    /// Optional WAV path relative to the recordings root; otherwise derived.
+    #[serde(default)]
+    pub path: Option<String>,
+}
+impl RecordingMeta {
+    /// Whether the ID is safe as a file name and a database key.
+    pub fn valid_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= 64
+            && !id.starts_with('.')
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    }
+    /// The ID is valid and the keys are DTMF digits only.
+    pub fn validate(&self) -> bool {
+        Self::valid_id(&self.id)
+            && self.keys.len() <= 64
+            && self
+                .keys
+                .bytes()
+                .all(|c| c.is_ascii_digit() || b"*#ABCD".contains(&c))
+    }
+}
+#[derive(Debug, Deserialize)]
+struct InboxResponse {
+    ok: bool,
+    #[serde(default)]
+    items: Vec<serde_json::Value>,
+}
+#[derive(Debug, Deserialize)]
+struct AckResponse {
+    ok: bool,
+}
+
+/// `{"op":"inbox"}`: completed recordings not yet acknowledged, oldest first.
+/// Items that fail validation are dropped (and stay unacknowledged). Errors are
+/// `telephony_unavailable`, `telephony_timeout` or `telephony_protocol`.
+pub fn inbox(socket: &Path) -> std::result::Result<Vec<RecordingMeta>, &'static str> {
+    let raw = exchange(
+        socket,
+        b"{\"op\":\"inbox\"}\n",
+        Instant::now() + INBOX_TIMEOUT,
+        MAX_INBOX_BYTES,
+    )?;
+    let response: InboxResponse = serde_json::from_slice(&raw).map_err(|_| code::PROTOCOL)?;
+    ensure_or(response.ok, code::UNAVAILABLE)?;
+    Ok(response
+        .items
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<RecordingMeta>(v).ok())
+        .filter(RecordingMeta::validate)
+        .collect())
+}
+/// `{"op":"ack","id":...}`: the recording is stored on the Core side.
+pub fn ack(socket: &Path, id: &str) -> std::result::Result<(), &'static str> {
+    ensure_or(RecordingMeta::valid_id(id), code::INVALID)?;
+    let mut line = serde_json::to_vec(&serde_json::json!({"op": "ack", "id": id}))
+        .map_err(|_| code::INVALID)?;
+    line.push(b'\n');
+    let raw = exchange(
+        socket,
+        &line,
+        Instant::now() + INBOX_TIMEOUT,
+        MAX_RESPONSE_BYTES,
+    )?;
+    let response: AckResponse = serde_json::from_slice(&raw).map_err(|_| code::PROTOCOL)?;
+    ensure_or(response.ok, code::PROTOCOL)
+}
+
+/// Sends one line to `socket` and reads one line (at most `max` bytes) before
+/// `deadline`.
+fn exchange(
+    socket: &Path,
+    line: &[u8],
+    deadline: Instant,
+    max: usize,
+) -> std::result::Result<Vec<u8>, &'static str> {
+    let left = || {
+        let d = deadline.saturating_duration_since(Instant::now());
+        if d.is_zero() {
+            Err(code::TIMEOUT)
+        } else {
+            Ok(d)
+        }
+    };
+    // A local socket: connect is immediate (refused, missing or accepted).
+    let mut stream = UnixStream::connect(socket).map_err(|_| code::UNAVAILABLE)?;
+    stream
+        .set_write_timeout(Some(left()?))
+        .map_err(|_| code::UNAVAILABLE)?;
+    stream.write_all(line).map_err(|_| code::UNAVAILABLE)?;
+    stream.flush().map_err(|_| code::UNAVAILABLE)?;
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 2048];
+    loop {
+        stream
+            .set_read_timeout(Some(left()?))
+            .map_err(|_| code::PROTOCOL)?;
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err(code::TIMEOUT)
+            }
+            Err(_) => return Err(code::PROTOCOL),
+        };
+        // Closed before a full line: the request was delivered, so the call
+        // may have happened; this is not a pre-message failure.
+        ensure_or(n > 0, code::PROTOCOL)?;
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            buf.truncate(pos);
+            return Ok(buf);
+        }
+        ensure_or(buf.len() < max, code::PROTOCOL)?;
+    }
 }
 
 /// `[a-z0-9_-]`, 1..=64: endpoint names and daemon error codes.
@@ -129,45 +285,7 @@ impl Telephony {
         line: &[u8],
         deadline: Instant,
     ) -> std::result::Result<Vec<u8>, &'static str> {
-        let left = || {
-            let d = deadline.saturating_duration_since(Instant::now());
-            if d.is_zero() {
-                Err(code::TIMEOUT)
-            } else {
-                Ok(d)
-            }
-        };
-        // A local socket: connect is immediate (refused, missing or accepted).
-        let mut stream = UnixStream::connect(&self.socket).map_err(|_| code::UNAVAILABLE)?;
-        stream
-            .set_write_timeout(Some(left()?))
-            .map_err(|_| code::UNAVAILABLE)?;
-        stream.write_all(line).map_err(|_| code::UNAVAILABLE)?;
-        stream.flush().map_err(|_| code::UNAVAILABLE)?;
-        let mut buf = Vec::with_capacity(512);
-        let mut chunk = [0u8; 2048];
-        loop {
-            stream
-                .set_read_timeout(Some(left()?))
-                .map_err(|_| code::PROTOCOL)?;
-            let n = match stream.read(&mut chunk) {
-                Ok(n) => n,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    return Err(code::TIMEOUT)
-                }
-                Err(_) => return Err(code::PROTOCOL),
-            };
-            // Closed before a full line: the request was delivered, so the call
-            // may have happened; this is not a pre-message failure.
-            ensure_or(n > 0, code::PROTOCOL)?;
-            buf.extend_from_slice(&chunk[..n]);
-            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                buf.truncate(pos);
-                return Ok(buf);
-            }
-            ensure_or(buf.len() < MAX_RESPONSE_BYTES, code::PROTOCOL)?;
-        }
+        exchange(&self.socket, line, deadline, MAX_RESPONSE_BYTES)
     }
     /// One call with an explicit client deadline (tests use a short one).
     fn call(
@@ -188,6 +306,8 @@ impl Telephony {
             pre_silence_ms: intent.pre_silence_ms,
             ring_timeout_s: intent.ring_timeout_s,
             max_call_s: intent.max_call_s,
+            atmosphere: intent.atmosphere.clone(),
+            engine: intent.engine.clone(),
         };
         let mut line = serde_json::to_vec(&request).map_err(|_| code::INVALID)?;
         line.push(b'\n');
@@ -328,6 +448,8 @@ mod tests {
             pre_silence_ms: 1200,
             ring_timeout_s: 30,
             max_call_s: 90,
+            atmosphere: None,
+            engine: None,
         }
     }
     fn request() -> DeliveryRequest {
@@ -403,6 +525,7 @@ mod tests {
                 &serde_json::json!(90)
             )
         );
+        assert!(line.get("atmosphere").is_none() && line.get("engine").is_none());
         serde_json::from_value::<CallRequest>(line).unwrap();
         assert_eq!(receipt.result, AckLevel::Answered);
         assert_eq!(receipt.adapter_id, "lab-1");
@@ -507,6 +630,68 @@ mod tests {
         assert!(Telephony::new("relative.sock".into(), "lab-1", "NEITH").is_err());
         assert!(Telephony::new("/run/t.sock".into(), "Lab 1", "NEITH").is_err());
         assert!(Telephony::new("/run/t.sock".into(), "lab-1", "NEITH\n").is_err());
+    }
+
+    #[test]
+    fn atmosphere_and_engine_reach_the_daemon() {
+        let path = socket_path();
+        let seen = serve(&path, answer("answered", serde_json::json!({})));
+        let mut i = intent();
+        i.atmosphere = Some("ominous".into());
+        i.engine = Some("espeak".into());
+        let mut p = payload();
+        p.body = serde_json::to_vec(&i).unwrap();
+        let req = request();
+        transport(&path)
+            .send(
+                Job {
+                    instrument_id: "lab-1",
+                    request: &req,
+                },
+                &p,
+            )
+            .unwrap();
+        let line: serde_json::Value = serde_json::from_str(&seen.recv().unwrap()).unwrap();
+        assert_eq!(
+            (&line["atmosphere"], &line["engine"]),
+            (&serde_json::json!("ominous"), &serde_json::json!("espeak"))
+        );
+    }
+
+    #[test]
+    fn inbox_and_ack() {
+        let path = socket_path();
+        let seen = serve(&path, |_| {
+            Some(
+                serde_json::json!({"ok": true, "items": [
+                    {"id": "rec-1", "endpoint": "ht802-1", "started_at": "2026-11-01T20:14:00Z",
+                     "ended_at": "2026-11-01T20:14:09Z", "duration_ms": 9000, "keys": "9",
+                     "hangup_by": "caller", "audio_sha256": "ab".repeat(32), "future": 1},
+                    {"id": "../etc", "keys": ""},
+                    {"id": "rec-2", "keys": "x"},
+                    {"nope": true}
+                ]})
+                .to_string(),
+            )
+        });
+        let items = inbox(&path).unwrap();
+        assert_eq!(seen.recv().unwrap(), "{\"op\":\"inbox\"}\n");
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            (items[0].id.as_str(), items[0].keys.as_str(), items[0].empty),
+            ("rec-1", "9", false)
+        );
+        assert_eq!(items[0].duration_ms, Some(9000));
+        let path = socket_path();
+        let seen = serve(&path, |_| Some(r#"{"ok":true}"#.into()));
+        ack(&path, "rec-1").unwrap();
+        let line: serde_json::Value = serde_json::from_str(&seen.recv().unwrap()).unwrap();
+        assert_eq!(line, serde_json::json!({"op": "ack", "id": "rec-1"}));
+        assert_eq!(ack(&path, "../x"), Err(code::INVALID));
+        assert_eq!(inbox(&socket_path()), Err(code::UNAVAILABLE));
+        let path = socket_path();
+        let _ = serve(&path, |_| Some(r#"{"ok":false}"#.into()));
+        assert_eq!(inbox(&path), Err(code::UNAVAILABLE));
     }
 
     #[test]

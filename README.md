@@ -80,6 +80,21 @@ docker compose exec -T neith machinectl call phone-1 "Acil durum testi." --urgen
 
 Emergency stop: `machinectl pause` stops all output; `machinectl delivery disable phone-1` stops only the phone (a call already ringing ends within `ring_timeout_s + max_call_s`, or hang up the handset). Details: [ADR 010](docs/decisions/010-call-channel.md).
 
+## Phone messages to Neith (phone batch 2)
+
+The phone is asynchronous: lift the handset, speak after the click and the line hiss, hang up (`#` also ends). Neith never answers on that call. Press `9` during the message when you need an answer, `0` when it should only remember. Turn it on with `[telephony] inbound = true` and a speech-to-text connector in `config/neith.toml` (`[stt] connector = "service"` uses the STT service socket `var/run/stt.sock`, which runs a local model or a cloud endpoint as configured on the host). Recordings live in `var/recordings/` (mode 0700, kept forever unless `[retention] recordings_days` is set).
+
+Afterwards the model (whichever connector `[provider]` selects) chooses among the **offered** instruments (enabled printers that accept private content, and the call instrument of the line you called from; each with its free-text `role`) or silence, a delay class, a register and the words; a seeded roll then fixes the actual time, a rare silence and a rare late echo in a later daily summary. Quiet hours, the gate, budgets and pause apply as for any job; a reply call never rings during quiet hours. Printed replies open with `KAYIT HH:MM` (when you spoke) and no greeting. With one printer, give it `channel_classes = ["print_public", "print_private"]` so it can take private replies. Details: [ADR 014](docs/decisions/014-inbound-phone-disposition-dice.md).
+
+```sh
+docker compose exec -T neith machinectl recordings 20                # metadata only: keys, duration, STT state, linked event
+docker compose exec -T neith machinectl explain <event-id>           # keys, offered instruments, model outcome, dice seed and rolls, delivery time
+docker compose exec -T neith machinectl recordings delete <recording-id>   # removes audio + JSON, redacts the transcript
+docker compose exec -T neith machinectl recordings delete --all
+```
+
+Calls use the atmosphere profile `[telephony] atmosphere` (`none`, `line`, `old-line`, `ominous`; default `line`) unless a speech driver sets its own `atmosphere`; `engine` picks the text-to-speech engine the telephony service tries first.
+
 ## Runtime policy (M2)
 
 Quiet hours, the communication budget, novelty and the scheduler heartbeat are configured in `config/neith.toml` (copy `config/neith.example.toml`; Compose passes it as `NEITH_CONFIG=/config/neith.toml`). Without the file the defaults apply: timezone `Europe/Istanbul`, quiet hours 23:00–08:00 (`quiet_start = quiet_end` disables them), heartbeat every 15 minutes, 3 autonomous prints per channel class per local day, the same observation not repeated within 24 hours ([ADR 006](docs/decisions/006-runtime-config-clock-policy.md)).
@@ -98,7 +113,7 @@ Before the first start of a build with schema 4, copy the database: `cp var/stat
 
 All keys live in `config/neith.toml` (every key optional; see `config/neith.example.toml` and [ADR 008](docs/decisions/008-compose-memory-retention-behaviours.md)): `[schedule]`, `[budget]`, `[novelty]` above, plus `[provider]`, `[retention]` and `[behaviours]`.
 
-- **Provider gateway.** Behaviour text is phrased by a provider; *when* something prints is decided by policy, never by the model. `connector = "disabled"` (default) prints deterministic Turkish fallback text; `"claude-code"` talks to the host gateway (`deploy/provider-gateway/`, a user systemd service running the unmodified `claude -p` under the owner's login; [ADR 007](docs/decisions/007-provider-connector-and-gateway.md)) over the socket `./var/run/provider.sock`, mounted at `/run/neith/provider.sock`. A timeout (`timeout_s`, default 60), an unavailable gateway or a limit falls back to the deterministic text. A non-empty `NEITH_PROVIDER` in `.env` overrides the file.
+- **Provider gateway.** Behaviour text is phrased by a provider; *when* something prints is decided by policy, never by the model. Every connector is interchangeable ("the model" is whichever is configured). `connector = "disabled"` (default) prints deterministic Turkish fallback text; `"openai-compatible"` (`base_url`, `model`, `api_key_env`) reaches any endpoint with that API shape, hosted or local (ADR 013); `"claude-code"` talks to the host gateway (`deploy/provider-gateway/`, a user systemd service running the unmodified `claude -p` under the owner's login; [ADR 007](docs/decisions/007-provider-connector-and-gateway.md)) over the socket `./var/run/provider.sock`, mounted at `/run/neith/provider.sock`. A timeout (`timeout_s`, default 60), an unavailable gateway or a limit falls back to the deterministic text. A non-empty `NEITH_PROVIDER` in `.env` overrides the file.
 - **Behaviours.** `daily_summary` (once a day at `daily_summary_at`, default 08:30: date, weekday, weather, yesterday's counts), `owner_reply` (every `owner.message`: the slip shows the message's first 60 characters and the reply; a message in quiet hours is answered at quiet end) and `pattern_notice` (the same observation suppressed as a repeat 3 times in 7 days gives one notice, then a 7-day cooldown). Autonomous behaviours count toward the daily budget.
 - **Memory.** Every policy decision writes an episode (spoken, suppressed or deferred; codes and a fingerprint hash, never text). A daily retention pass redacts owner text after 30 days and other text after 180, deletes episodes after 180 days, and writes one `retention` audit row with counts.
 
@@ -196,7 +211,8 @@ docker compose exec -T neith machinectl replay ce011e12-3fe1-46a2-9684-2fbc72684
 - `contracts/`: schema-v1 events, observations, channel-neutral intents/requests, attempts, memory records, `Driver`/`Transport` traits and channel classes.
 - `core/`: SQLite migrations, runtime config and clock, policy pipeline and scheduler, durable queue, worker, fake provider, instrument registry/config, `machinectl`.
 - `drivers/text-preview/`: stable text preview (32 columns by default), not a real printer encoding.
-- `drivers/speech/` and `transports/telephony/`: call payloads and the telephony service client (M4, [ADR 010](docs/decisions/010-call-channel.md)).
+- `drivers/speech/` and `transports/telephony/`: call payloads, the telephony service client and its inbox (M4, [ADR 010](docs/decisions/010-call-channel.md), [ADR 014](docs/decisions/014-inbound-phone-disposition-dice.md)).
+- `core/src/inbound.rs`, `core/src/stt.rs`: phone recordings, the speech-to-text connector, disposition and dice (ADR 014).
 - `transports/file/`: simulator; atomic file artifacts and acknowledgement sidecars.
 - `config/instruments.example.toml`: instrument configuration; copy to `config/instruments.toml`. Without it, the simulator is the only instrument. `machinectl instruments` shows the active set ([ADR 003](docs/decisions/003-instrument-model.md)).
 - `patterns/manual-observation/`: one meaningful, manually triggered example.

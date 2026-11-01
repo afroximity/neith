@@ -1,6 +1,7 @@
 //! Runtime configuration `config/neith.toml` (ADR 006, ADR 008): schedule, quiet
-//! hours, communication budget, novelty window, provider connector, retention and
-//! behaviours. A missing file means the defaults.
+//! hours, communication budget, novelty window, provider connector, retention,
+//! behaviours, and the inbound phone pipeline (ADR 014: telephony inbox, speech-
+//! to-text connector, disposition dice). A missing file means the defaults.
 use anyhow::{anyhow, bail, ensure, Result};
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
@@ -8,7 +9,9 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 /// Provider connectors `[provider] connector` and `NEITH_PROVIDER` accept (ADR 007).
-pub const CONNECTORS: &[&str] = &["disabled", "fake", "claude-code"];
+/// `openai-compatible` (agent P, ADR 013) is any HTTP endpoint with that API
+/// shape: a hosted API, a router, or a local server.
+pub const CONNECTORS: &[&str] = &["disabled", "fake", "claude-code", "openai-compatible"];
 
 /// `[provider]`: which connector phrases behaviour text, and how to reach it.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,6 +22,11 @@ pub struct ProviderSettings {
     pub socket: PathBuf,
     /// Deadline of one provider call in seconds, `5..=300`.
     pub timeout_s: u32,
+    /// HTTP connectors (`openai-compatible`): endpoint base URL, model name and
+    /// the name of the environment variable holding the API key (never the key).
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub api_key_env: Option<String>,
 }
 impl Default for ProviderSettings {
     fn default() -> Self {
@@ -26,6 +34,91 @@ impl Default for ProviderSettings {
             connector: "disabled".into(),
             socket: PathBuf::from("/run/neith/provider.sock"),
             timeout_s: 60,
+            base_url: None,
+            model: None,
+            api_key_env: None,
+        }
+    }
+}
+
+/// Speech-to-text connectors `[stt] connector` accepts (ADR 014).
+pub const STT_CONNECTORS: &[&str] = &["disabled", "fake", "service"];
+
+/// `[telephony]` (ADR 014): the inbound inbox and the call voice defaults.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TelephonySettings {
+    /// Poll the telephony daemon's inbox for owner recordings.
+    pub inbound: bool,
+    /// Telephony daemon socket (inbox and ack).
+    pub socket: PathBuf,
+    /// Seconds between inbox polls, `1..=300`.
+    pub poll_s: u32,
+    /// Default atmosphere profile of every call (`none`, `line`, `old-line`, `ominous`).
+    pub atmosphere: Option<String>,
+    /// Preferred TTS engine of every call; unset leaves it to the daemon.
+    pub engine: Option<String>,
+}
+impl Default for TelephonySettings {
+    fn default() -> Self {
+        Self {
+            inbound: false,
+            socket: PathBuf::from("/run/neith/telephony.sock"),
+            poll_s: 5,
+            atmosphere: Some("line".into()),
+            engine: None,
+        }
+    }
+}
+
+/// `[stt]` (ADR 014): which speech-to-text connector transcribes recordings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SttSettings {
+    /// `disabled`, `fake` or `service` (the STT socket, spec interface 3).
+    pub connector: String,
+    pub socket: PathBuf,
+    /// Deadline of one transcription in seconds, `5..=300`.
+    pub timeout_s: u32,
+    /// Spoken language hint (`[a-z]{2,3}`).
+    pub language: String,
+}
+impl Default for SttSettings {
+    fn default() -> Self {
+        Self {
+            connector: "disabled".into(),
+            socket: PathBuf::from("/run/neith/stt.sock"),
+            timeout_s: 60,
+            language: "tr".into(),
+        }
+    }
+}
+
+/// `[disposition]` (ADR 014): the dice of phone replies. Minutes and days are
+/// inclusive ranges `[lo, hi]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DispositionSettings {
+    /// Probability that a reply is silently dropped (never with key `9`).
+    pub silence_p: f64,
+    /// Probability that a later daily summary echoes the message days after.
+    pub echo_p: f64,
+    pub soon_minutes: (u32, u32),
+    pub hours_minutes: (u32, u32),
+    /// Latest local time of a `tomorrow` reply; the earliest is quiet_end + 30 min.
+    pub tomorrow_latest: NaiveTime,
+    /// Days of a `when_relevant` reply when no daily summary is configured.
+    pub when_relevant_days: (u32, u32),
+    /// Longest reply text in characters.
+    pub max_chars: usize,
+}
+impl Default for DispositionSettings {
+    fn default() -> Self {
+        Self {
+            silence_p: 0.1,
+            echo_p: 0.05,
+            soon_minutes: (2, 20),
+            hours_minutes: (40, 300),
+            tomorrow_latest: hm(21, 0),
+            when_relevant_days: (1, 4),
+            max_chars: 280,
         }
     }
 }
@@ -40,6 +133,9 @@ pub struct Retention {
     pub episodes_days: u32,
     /// Other event text is redacted; heartbeat rows are deleted.
     pub events_days: u32,
+    /// Phone recordings (audio, metadata file, transcript) are deleted; 0 keeps
+    /// them forever (owner decision, ADR 014).
+    pub recordings_days: u32,
 }
 impl Default for Retention {
     fn default() -> Self {
@@ -47,6 +143,7 @@ impl Default for Retention {
             owner_text_days: 30,
             episodes_days: 180,
             events_days: 180,
+            recordings_days: 0,
         }
     }
 }
@@ -70,6 +167,9 @@ pub struct RuntimeConfig {
     pub daily_summary_at: Option<NaiveTime>,
     /// Whether repeated suppressions produce a pattern notice.
     pub pattern_notice: bool,
+    pub telephony: TelephonySettings,
+    pub stt: SttSettings,
+    pub disposition: DispositionSettings,
 }
 
 impl Default for RuntimeConfig {
@@ -86,6 +186,9 @@ impl Default for RuntimeConfig {
             retention: Some(Retention::default()),
             daily_summary_at: Some(hm(8, 30)),
             pattern_notice: true,
+            telephony: TelephonySettings::default(),
+            stt: SttSettings::default(),
+            disposition: DispositionSettings::default(),
         }
     }
 }
@@ -109,6 +212,40 @@ struct File {
     retention: RetentionFile,
     #[serde(default)]
     behaviours: Behaviours,
+    #[serde(default)]
+    telephony: TelephonyFile,
+    #[serde(default)]
+    stt: SttFile,
+    #[serde(default)]
+    disposition: DispositionFile,
+}
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct TelephonyFile {
+    inbound: Option<bool>,
+    socket: Option<String>,
+    poll_s: Option<u32>,
+    atmosphere: Option<String>,
+    engine: Option<String>,
+}
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct SttFile {
+    connector: Option<String>,
+    socket: Option<String>,
+    timeout_s: Option<u32>,
+    language: Option<String>,
+}
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct DispositionFile {
+    silence_p: Option<f64>,
+    echo_p: Option<f64>,
+    soon_minutes: Option<[u32; 2]>,
+    hours_minutes: Option<[u32; 2]>,
+    tomorrow_latest: Option<String>,
+    when_relevant_days: Option<[u32; 2]>,
+    max_chars: Option<usize>,
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -116,6 +253,9 @@ struct Provider {
     connector: Option<String>,
     socket: Option<String>,
     timeout_s: Option<u32>,
+    base_url: Option<String>,
+    model: Option<String>,
+    api_key_env: Option<String>,
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -123,6 +263,7 @@ struct RetentionFile {
     owner_text_days: Option<u32>,
     episodes_days: Option<u32>,
     events_days: Option<u32>,
+    recordings_days: Option<u32>,
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -150,6 +291,34 @@ struct Novelty {
     window_hours: Option<u32>,
 }
 
+fn socket_path(field: &str, socket: String) -> Result<PathBuf> {
+    ensure!(
+        socket.starts_with('/') && socket.len() <= 100,
+        "{field} must be an absolute path"
+    );
+    Ok(PathBuf::from(socket))
+}
+/// `[a-z0-9_-]{1,32}`: atmosphere and engine names (the daemon decides which exist).
+fn voice_name(field: &str, value: String) -> Result<Option<String>> {
+    ensure!(
+        !value.is_empty()
+            && value.len() <= 32
+            && value
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"-_".contains(&c)),
+        "{field} must be 1..=32 of a-z, 0-9, - and _"
+    );
+    Ok(Some(value))
+}
+/// `[lo, hi]` with `min <= lo <= hi <= max`.
+fn range(field: &str, [lo, hi]: [u32; 2], min: u32, max: u32) -> Result<(u32, u32)> {
+    ensure!(
+        lo >= min && lo <= hi && hi <= max,
+        "{field} must be [lo, hi] with {min} <= lo <= hi <= {max}"
+    );
+    Ok((lo, hi))
+}
+
 fn parse_time(field: &str, value: &str) -> Result<NaiveTime> {
     ensure!(value.len() == 5, "{field} must be HH:MM");
     NaiveTime::parse_from_str(value, "%H:%M").map_err(|_| anyhow!("{field} must be HH:MM"))
@@ -170,6 +339,9 @@ impl RuntimeConfig {
             retention: None,
             daily_summary_at: None,
             pattern_notice: false,
+            telephony: TelephonySettings::default(),
+            stt: SttSettings::default(),
+            disposition: DispositionSettings::default(),
         }
     }
     pub fn from_toml(text: &str) -> Result<Self> {
@@ -202,20 +374,46 @@ impl RuntimeConfig {
         if let Some(name) = file.provider.connector {
             ensure!(
                 CONNECTORS.contains(&name.as_str()),
-                "provider connector must be disabled, fake or claude-code"
+                "provider connector must be disabled, fake, claude-code or openai-compatible"
             );
             c.provider.connector = name;
         }
         if let Some(socket) = file.provider.socket {
-            ensure!(
-                socket.starts_with('/') && socket.len() <= 100,
-                "provider socket must be an absolute path"
-            );
-            c.provider.socket = PathBuf::from(socket);
+            c.provider.socket = socket_path("provider socket", socket)?;
         }
         if let Some(t) = file.provider.timeout_s {
             ensure!((5..=300).contains(&t), "provider timeout_s must be 5..=300");
             c.provider.timeout_s = t;
+        }
+        if let Some(url) = file.provider.base_url {
+            ensure!(
+                (url.starts_with("http://") || url.starts_with("https://"))
+                    && url.len() <= 200
+                    && !url.chars().any(|c| c.is_whitespace() || c.is_control()),
+                "provider base_url must be an http(s) URL"
+            );
+            c.provider.base_url = Some(url);
+        }
+        if let Some(model) = file.provider.model {
+            ensure!(
+                !model.is_empty()
+                    && model.len() <= 128
+                    && !model.chars().any(|c| c.is_whitespace() || c.is_control()),
+                "provider model must be 1..=128 characters without spaces"
+            );
+            c.provider.model = Some(model);
+        }
+        if let Some(name) = file.provider.api_key_env {
+            ensure!(
+                !name.is_empty()
+                    && name.len() <= 64
+                    && !name.starts_with(|c: char| c.is_ascii_digit())
+                    && name
+                        .bytes()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_'),
+                "provider api_key_env must be an environment variable name"
+            );
+            c.provider.api_key_env = Some(name);
         }
         let mut retention = Retention::default();
         for (field, value, slot) in [
@@ -240,7 +438,79 @@ impl RuntimeConfig {
                 *slot = days;
             }
         }
+        if let Some(days) = file.retention.recordings_days {
+            ensure!(days <= 3650, "recordings_days must be 0..=3650");
+            retention.recordings_days = days;
+        }
         c.retention = Some(retention);
+        let t = file.telephony;
+        if let Some(on) = t.inbound {
+            c.telephony.inbound = on;
+        }
+        if let Some(socket) = t.socket {
+            c.telephony.socket = socket_path("telephony socket", socket)?;
+        }
+        if let Some(p) = t.poll_s {
+            ensure!((1..=300).contains(&p), "telephony poll_s must be 1..=300");
+            c.telephony.poll_s = p;
+        }
+        if let Some(a) = t.atmosphere {
+            c.telephony.atmosphere = voice_name("telephony atmosphere", a)?;
+        }
+        if let Some(e) = t.engine {
+            c.telephony.engine = voice_name("telephony engine", e)?;
+        }
+        let stt = file.stt;
+        if let Some(name) = stt.connector {
+            ensure!(
+                STT_CONNECTORS.contains(&name.as_str()),
+                "stt connector must be disabled, fake or service"
+            );
+            c.stt.connector = name;
+        }
+        if let Some(socket) = stt.socket {
+            c.stt.socket = socket_path("stt socket", socket)?;
+        }
+        if let Some(t) = stt.timeout_s {
+            ensure!((5..=300).contains(&t), "stt timeout_s must be 5..=300");
+            c.stt.timeout_s = t;
+        }
+        if let Some(l) = stt.language {
+            ensure!(
+                (2..=3).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_lowercase()),
+                "stt language must be a 2..3 letter code"
+            );
+            c.stt.language = l;
+        }
+        let d = file.disposition;
+        for (field, value, slot) in [
+            ("silence_p", d.silence_p, &mut c.disposition.silence_p),
+            ("echo_p", d.echo_p, &mut c.disposition.echo_p),
+        ] {
+            if let Some(p) = value {
+                ensure!((0.0..=1.0).contains(&p), "{field} must be 0..=1");
+                *slot = p;
+            }
+        }
+        if let Some(r) = d.soon_minutes {
+            c.disposition.soon_minutes = range("soon_minutes", r, 0, 1440)?;
+        }
+        if let Some(r) = d.hours_minutes {
+            c.disposition.hours_minutes = range("hours_minutes", r, 0, 2880)?;
+        }
+        if let Some(t) = d.tomorrow_latest {
+            c.disposition.tomorrow_latest = parse_time("tomorrow_latest", &t)?;
+        }
+        if let Some(r) = d.when_relevant_days {
+            c.disposition.when_relevant_days = range("when_relevant_days", r, 1, 30)?;
+        }
+        if let Some(n) = d.max_chars {
+            ensure!(
+                (20..=1000).contains(&n),
+                "disposition max_chars must be 20..=1000"
+            );
+            c.disposition.max_chars = n;
+        }
         if let Some(t) = file.behaviours.daily_summary_at {
             c.daily_summary_at = Some(parse_time("daily_summary_at", &t)?);
         }
@@ -257,7 +527,7 @@ impl RuntimeConfig {
         if let Some(name) = name.filter(|n| !n.is_empty()) {
             ensure!(
                 CONNECTORS.contains(&name),
-                "provider must be disabled, fake or claude-code"
+                "provider must be disabled, fake, claude-code or openai-compatible"
             );
             self.provider.connector = name.to_owned();
         }
@@ -372,7 +642,11 @@ impl RuntimeConfig {
             "pattern_notice": self.pattern_notice,
             "retention": self.retention.map(|r| serde_json::json!({
                 "owner_text_days": r.owner_text_days, "episodes_days": r.episodes_days,
-                "events_days": r.events_days})),
+                "events_days": r.events_days, "recordings_days": r.recordings_days})),
+            "telephony": {"inbound": self.telephony.inbound, "atmosphere": self.telephony.atmosphere,
+                          "engine": self.telephony.engine},
+            "stt": self.stt.connector,
+            "disposition": {"silence_p": self.disposition.silence_p, "echo_p": self.disposition.echo_p},
         })
     }
 }
@@ -420,6 +694,36 @@ mod tests {
         c.override_connector(Some("claude-code")).unwrap();
         assert_eq!(c.provider.connector, "claude-code");
         assert!(c.override_connector(Some("codex")).is_err());
+        let c = RuntimeConfig::from_toml(
+            "[provider]\nconnector = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:11434/v1\"\n\
+             model = \"qwen2.5:7b\"\napi_key_env = \"NEITH_MODEL_API_KEY\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.provider.connector, "openai-compatible");
+        assert_eq!(c.provider.model.as_deref(), Some("qwen2.5:7b"));
+        assert_eq!(
+            c.provider.api_key_env.as_deref(),
+            Some("NEITH_MODEL_API_KEY")
+        );
+        let c = RuntimeConfig::from_toml(
+            "[retention]\nrecordings_days = 0\n[telephony]\ninbound = true\natmosphere = \"old-line\"\n\
+             engine = \"piper\"\n[stt]\nconnector = \"service\"\ntimeout_s = 90\n\
+             [disposition]\nsilence_p = 0\necho_p = 1\nsoon_minutes = [1, 1]\ntomorrow_latest = \"20:00\"\n",
+        )
+        .unwrap();
+        assert!(c.telephony.inbound);
+        assert_eq!(c.telephony.atmosphere.as_deref(), Some("old-line"));
+        assert_eq!(c.telephony.engine.as_deref(), Some("piper"));
+        assert_eq!((c.stt.connector.as_str(), c.stt.timeout_s), ("service", 90));
+        assert_eq!(c.retention.unwrap().recordings_days, 0);
+        assert_eq!((c.disposition.silence_p, c.disposition.echo_p), (0.0, 1.0));
+        assert_eq!(c.disposition.soon_minutes, (1, 1));
+        assert_eq!(c.disposition.tomorrow_latest, hm(20, 0));
+        let d = RuntimeConfig::default();
+        assert!(!d.telephony.inbound);
+        assert_eq!(d.telephony.atmosphere.as_deref(), Some("line"));
+        assert_eq!(d.stt.connector, "disabled");
+        assert_eq!(d.disposition.hours_minutes, (40, 300));
         for bad in [
             "[schedule]\ntimezone = \"Mars/Olympus\"",
             "[schedule]\nquiet_start = \"7:00\"",
@@ -430,11 +734,25 @@ mod tests {
             "[novelty]\nwindow_hours = -1",
             "[other]\nx = 1",
             "[provider]\nconnector = \"openai\"",
+            "[provider]\nbase_url = \"ftp://x\"",
+            "[provider]\napi_key_env = \"lower\"",
             "[provider]\ntimeout_s = 1",
             "[provider]\nsocket = \"relative.sock\"",
             "[retention]\nowner_text_days = 0",
             "[behaviours]\ndaily_summary_at = \"8:30\"",
             "[behaviours]\nweekly = true",
+            "[retention]\nrecordings_days = 4000",
+            "[telephony]\nsocket = \"x.sock\"",
+            "[telephony]\npoll_s = 0",
+            "[telephony]\natmosphere = \"Old Line\"",
+            "[stt]\nconnector = \"whisper\"",
+            "[stt]\ntimeout_s = 1",
+            "[stt]\nlanguage = \"TR\"",
+            "[disposition]\nsilence_p = 1.5",
+            "[disposition]\nsoon_minutes = [20, 2]",
+            "[disposition]\nwhen_relevant_days = [0, 4]",
+            "[disposition]\nmax_chars = 5",
+            "[disposition]\nmood = \"dark\"",
         ] {
             assert!(RuntimeConfig::from_toml(bad).is_err(), "{bad}");
         }

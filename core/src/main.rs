@@ -1,6 +1,8 @@
 use anyhow::{bail, ensure, Result};
 use neith_contracts::Event;
-use neith_core::{weather::WeatherWorker, Core, Lane, Registry, RuntimeConfig, SCHEMA_VERSION};
+use neith_core::{
+    weather::WeatherWorker, CallDefaults, Core, Lane, Registry, RuntimeConfig, SCHEMA_VERSION,
+};
 use serde_json::json;
 use std::{
     env,
@@ -18,6 +20,7 @@ fn run() -> Result<()> {
         println!("machinectl dashboard   (owner page on 0.0.0.0:8080; Compose publishes it on 127.0.0.1:8080 only)");
         println!("machinectl provider usage [--since <hours>] | memory [--kind <kind>] [N]");
         println!("machinectl call <instrument-id> \"<text>\" [--urgent] [--wait <seconds>]   (owner call; quiet hours allow --urgent only; output has no text)");
+        println!("machinectl recordings [N] | recordings delete <recording-id>|--all   (phone recordings: metadata only; delete removes audio and transcript)");
         println!("machinectl scenario run <file.yaml> [--preview] | scenario replay <name> | demo printer [--preview] [--wait <seconds>]");
         println!("machinectl simulate week <scenario.yaml> [--report <path>]   (throwaway database under TMPDIR, fake provider, file simulator)");
         println!("  --preview renders without storing or sending and prints the message text (owner command; status and logs never show it)");
@@ -56,6 +59,7 @@ fn run() -> Result<()> {
         // Flags are checked by `neith_core::call::parse_args`.
         "call" => (3..=6).contains(&args.len()),
         "memory" => (1..=4).contains(&args.len()),
+        "recordings" => (1..=3).contains(&args.len()),
         _ => args.len() == 1,
     };
     ensure!(arguments_ok, "invalid command arguments");
@@ -64,7 +68,15 @@ fn run() -> Result<()> {
     let config = PathBuf::from(
         env::var("NEITH_INSTRUMENTS").unwrap_or_else(|_| "config/instruments.toml".into()),
     );
-    let (registry, config_source) = Registry::load(&config, &output)?;
+    let (mut runtime, runtime_source) = RuntimeConfig::load(&PathBuf::from(
+        env::var("NEITH_CONFIG").unwrap_or_else(|_| "config/neith.toml".into()),
+    ))?;
+    // Call voice defaults (`[telephony] atmosphere`, `engine`) for speech drivers.
+    let call_defaults = CallDefaults {
+        atmosphere: runtime.telephony.atmosphere.clone(),
+        engine: runtime.telephony.engine.clone(),
+    };
+    let (registry, config_source) = Registry::load_with(&config, &output, &call_defaults)?;
     if command == "instruments" {
         println!(
             "{}",
@@ -74,9 +86,6 @@ fn run() -> Result<()> {
         );
         return Ok(());
     }
-    let (mut runtime, runtime_source) = RuntimeConfig::load(&PathBuf::from(
-        env::var("NEITH_CONFIG").unwrap_or_else(|_| "config/neith.toml".into()),
-    ))?;
     // `NEITH_PROVIDER` (when non-empty) overrides `[provider] connector`.
     runtime.override_connector(env::var("NEITH_PROVIDER").ok().as_deref())?;
     let provider = runtime.provider.connector.clone();
@@ -88,7 +97,11 @@ fn run() -> Result<()> {
     let socket = runtime.provider.socket.clone();
     let timezone = runtime.timezone.name().to_owned();
     let call_runtime = runtime.clone();
+    let inbound_runtime = runtime.clone();
+    let recordings =
+        PathBuf::from(env::var("NEITH_RECORDINGS").unwrap_or_else(|_| "var/recordings".into()));
     let mut core = Core::open_with(&db, runtime)?;
+    core.set_recordings_dir(recordings.clone());
     match command {
         "run" => {
             let connector = neith_providers::build(&provider, &socket)
@@ -122,14 +135,56 @@ fn run() -> Result<()> {
             } else {
                 None
             };
+            // Inbound phone messages (ADR 014): inbox polling and speech-to-text
+            // on their own thread and connection, so a slow transcription never
+            // holds printing or calls. Transcripts are never logged.
+            let inbound_worker = if inbound_runtime.telephony.inbound {
+                let poll = Duration::from_secs(u64::from(inbound_runtime.telephony.poll_s));
+                let stt = neith_core::stt::build(&inbound_runtime.stt);
+                println!(
+                    "{}",
+                    json!({"action":"inbound_started","stt":stt.name(),"poll_s":poll.as_secs()})
+                );
+                let mut inbound_core = Core::open_with(&db, inbound_runtime)?;
+                inbound_core.set_recordings_dir(recordings.clone());
+                Some(thread::Builder::new().name("inbound-worker".into()).spawn(
+                    move || -> Result<()> {
+                        let mut next_poll = Instant::now();
+                        let mut last_error = None;
+                        loop {
+                            if Instant::now() >= next_poll {
+                                next_poll = Instant::now() + poll;
+                                let p = inbound_core.poll_inbox()?;
+                                if p.received > 0 || p.error != last_error {
+                                    println!(
+                                        "{}",
+                                        json!({"action":"inbox","received":p.received,"acked":p.acked,"error":p.error})
+                                    );
+                                }
+                                last_error = p.error;
+                            }
+                            match inbound_core.transcribe(stt.as_ref())? {
+                                Some(summary) => println!("{summary}"),
+                                None => thread::sleep(Duration::from_millis(500)),
+                            }
+                        }
+                    },
+                )?)
+            } else {
+                None
+            };
+            let mut workers = vec![("call", call_worker), ("inbound", inbound_worker)];
             loop {
-                if call_worker.as_ref().is_some_and(|w| w.is_finished()) {
-                    let result = call_worker
-                        .map(|w| w.join())
-                        .ok_or_else(|| anyhow::anyhow!("call worker missing"))?;
-                    match result {
-                        Ok(Err(e)) => bail!("call worker stopped: {e}"),
-                        _ => bail!("call worker stopped"),
+                for (name, worker) in &mut workers {
+                    if worker.as_ref().is_some_and(|w| w.is_finished()) {
+                        let result = worker
+                            .take()
+                            .map(|w| w.join())
+                            .ok_or_else(|| anyhow::anyhow!("{name} worker missing"))?;
+                        match result {
+                            Ok(Err(e)) => bail!("{name} worker stopped: {e}"),
+                            _ => bail!("{name} worker stopped"),
+                        }
                     }
                 }
                 if let Some(result) = weather.as_mut().and_then(|w| w.poll(core.now())) {
@@ -164,6 +219,10 @@ fn run() -> Result<()> {
                         json!({"action":"compose","event_id":c.event_id,"behaviour":c.behaviour,
                                "outcome":c.outcome,"provider_call":c.provider_call,"stored":c.stored})
                     );
+                }
+                // Phone dispositions: one model call each, no transaction open.
+                if let Some(d) = core.dispose(&registry, connector.as_ref())? {
+                    println!("{d}");
                 }
                 core.tick_lane(&registry, Lane::Print)?;
                 thread::sleep(Duration::from_millis(250));
@@ -209,6 +268,33 @@ fn run() -> Result<()> {
                 println!("{row}");
             }
         }
+        "recordings" => match &args[1..] {
+            [] => core.recordings(50)?.iter().for_each(|r| println!("{r}")),
+            [n] => {
+                let n = n
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| (1..=10_000).contains(n))
+                    .ok_or_else(|| anyhow::anyhow!("recordings count must be 1..=10000"))?;
+                core.recordings(n)?.iter().for_each(|r| println!("{r}"));
+            }
+            [delete, all] if delete == "delete" && all == "--all" => {
+                let n = core.delete_all_recordings()?;
+                println!("{}", json!({"action":"recordings_delete","deleted":n}));
+            }
+            [delete, id] if delete == "delete" => {
+                ensure!(
+                    neith_telephony_transport::RecordingMeta::valid_id(id),
+                    "invalid recording ID"
+                );
+                let deleted = core.delete_recording(id)?;
+                println!(
+                    "{}",
+                    json!({"action":"recording_delete","recording":id,"deleted":deleted})
+                );
+            }
+            _ => bail!("usage: machinectl recordings [N] | recordings delete <id>|--all"),
+        },
         "inject" => {
             let mut bytes = Vec::new();
             let reader: Box<dyn Read> = if args[1] == "-" {

@@ -146,7 +146,9 @@ pub(crate) fn daily_summary(
             _ => {}
         }
     }
-    let facts = json!({
+    // A due late echo of a phone message (ADR 014): only its weekday and time.
+    let echo = crate::inbound::take_echo(conn, config, now)?;
+    let mut facts = json!({
         "date": today.to_string(),
         "weekday": config.weekday_tr(now),
         "weather": weather::facts(conn, config, now)?,
@@ -157,9 +159,13 @@ pub(crate) fn daily_summary(
             "owner_messages": owner.len(),
         },
     });
+    if let Some((_, e)) = &echo {
+        facts["echo"] = e.clone();
+    }
     let scheduled = config.daily_summary_at.unwrap_or(NaiveTime::MIN);
     let late = now - config.local_instant(today, scheduled);
     let trigger = json!({
+        "echo_event": echo.as_ref().map(|(id, _)| id),
         "behaviour": "daily_summary",
         "day": today.to_string(),
         "scheduled": scheduled.format("%H:%M").to_string(),
@@ -167,7 +173,7 @@ pub(crate) fn daily_summary(
         "episode_count": rows.len(),
         "episodes": rows.iter().take(MAX_REFERENCED).map(|r| r.0).collect::<Vec<_>>(),
     });
-    create(
+    let created = create(
         conn,
         config,
         now,
@@ -176,7 +182,12 @@ pub(crate) fn daily_summary(
         &facts,
         Privacy::Public,
         &trigger,
-    )
+    )?;
+    if let Some((phone, _)) = &echo {
+        let detail = json!({"summary_event": created.0}).to_string();
+        audit(conn, now, "late_echo", Some(phone), None, Some(&detail))?;
+    }
+    Ok(created)
 }
 
 /// After `event` was suppressed as a repeat: when its fingerprint has been
@@ -253,7 +264,7 @@ pub(crate) fn pattern_notice(
 }
 
 /// One line of at most `max` characters (with `…` when cut).
-fn one_line(text: &str, max: usize) -> String {
+pub(crate) fn one_line(text: &str, max: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= max {
         flat
@@ -265,7 +276,7 @@ fn one_line(text: &str, max: usize) -> String {
 }
 
 /// Cuts `text` to at most `max` bytes on a character boundary.
-fn fit(mut text: String, max: usize) -> String {
+pub(crate) fn fit(mut text: String, max: usize) -> String {
     while text.len() > max {
         text.pop();
     }
@@ -311,7 +322,7 @@ pub fn fallback_text(behaviour: &str, facts: &Value) -> String {
                 .as_object()
                 .map(|m| m.values().filter_map(Value::as_u64).sum())
                 .unwrap_or(0);
-            format!(
+            let mut text = format!(
                 "Günaydın. {}, {}.\n{}\nDün: {} not, {} bastırılan, {} mesaj.",
                 long_date(facts["date"].as_str().unwrap_or("")),
                 facts["weekday"].as_str().unwrap_or(""),
@@ -319,7 +330,15 @@ pub fn fallback_text(behaviour: &str, facts: &Value) -> String {
                 y["spoken"].as_u64().unwrap_or(0),
                 suppressed,
                 y["owner_messages"].as_u64().unwrap_or(0),
-            )
+            );
+            if let Some(e) = facts["echo"].as_object() {
+                text.push_str(&format!(
+                    "\n{} {}. Unutmadım.",
+                    e.get("weekday").and_then(Value::as_str).unwrap_or(""),
+                    e.get("time").and_then(Value::as_str).unwrap_or("")
+                ));
+            }
+            text
         }
         "owner_reply" => format!(
             "Mesajını aldım ({} {}).\nŞu an yanıt yazamıyorum; not ettim.",

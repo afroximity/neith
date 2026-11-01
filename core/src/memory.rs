@@ -130,7 +130,7 @@ const RECORDED: &str =
 
 /// Replaces the message text of one event row; IDs, decisions, policy,
 /// fingerprints, attempts and receipts stay.
-fn redact(conn: &Connection, now: DateTime<Utc>, id: &str) -> Result<()> {
+pub(crate) fn redact(conn: &Connection, now: DateTime<Utc>, id: &str) -> Result<()> {
     let (body, request): (String, Option<String>) = conn.query_row(
         "SELECT body,request FROM events WHERE event_id=?1",
         [id],

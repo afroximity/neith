@@ -907,7 +907,7 @@ fn schema_one_database_migrates_to_the_current_schema() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        5
+        6
     );
     let (body, receipt): (String, String) = db
         .query_row(
@@ -1158,7 +1158,7 @@ fn only_attempts_that_may_have_printed_consume_budget() {
 }
 
 #[test]
-fn schema_two_database_migrates_to_current_and_six_is_refused() {
+fn schema_two_database_migrates_to_current_and_seven_is_refused() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("neith.db");
     let output = dir.path().join("output");
@@ -1198,14 +1198,14 @@ fn schema_two_database_migrates_to_current_and_six_is_refused() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        5
+        6
     );
-    db.execute_batch("PRAGMA user_version=6;").unwrap();
+    db.execute_batch("PRAGMA user_version=7;").unwrap();
     assert!(Core::open(&path).is_err());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        6
+        7
     );
 }
 
