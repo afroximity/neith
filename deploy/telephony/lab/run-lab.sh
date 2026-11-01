@@ -14,7 +14,11 @@
 #      and hangs up -> the inbox has one recording with keys "9", hangup_by caller, audio
 #      correlating with the fixture; ack empties the inbox, also after a service restart,
 #   8. inbound with `0#`: Neith ends the call on `#` -> keys "0#",
-#   9. softphone stopped: unavailable + endpoint_unregistered.
+#   9. segmented calls (ADR 019): tts, a clip from the read-only media mount, the question,
+#      a collect window, tts. lab-1 presses 1 after the question -> collected "1" and the
+#      window cut short; no press -> collected "" after the timeout; hang-up during the clip
+#      -> answered + hangup_during_message, collected "",
+#  10. softphone stopped: unavailable + endpoint_unregistered.
 # Usage: deploy/telephony/lab/run-lab.sh [--keep]   (--keep leaves the stack running)
 # Ports default away from a running production/spike PBX (5060/5038) and can be overridden.
 set -euo pipefail
@@ -42,8 +46,21 @@ WORK="$(mktemp -d /tmp/neith-tlab.XXXXXX)"  # short: AF_UNIX paths max 107 bytes
 export LAB_RUN_DIR="$WORK/run"
 export LAB_RECORDINGS_DIR="$WORK/recordings"
 export LAB_STORE_DIR="$WORK/store"
+export LAB_MEDIA_DIR="$WORK/media"
 export LAB_INBOUND_MAX_S="${LAB_INBOUND_MAX_S:-30}"
-mkdir -p "$LAB_RUN_DIR" "$LAB_RECORDINGS_DIR" "$LAB_STORE_DIR"
+mkdir -p "$LAB_RUN_DIR" "$LAB_RECORDINGS_DIR" "$LAB_STORE_DIR" "$LAB_MEDIA_DIR/clips"
+# A 3 s "song" for the clip segment: a little melody, 8 kHz mono 16-bit like the media service.
+python3 - "$LAB_MEDIA_DIR/clips/lab-clip.wav" <<'PY'
+import math, struct, sys, wave
+notes = [392, 440, 494, 523, 494, 440]
+frames = bytearray()
+for i in range(8000 * 3):
+    hz = notes[(i // 4000) % len(notes)]
+    env = min(1.0, (i % 4000) / 200, (4000 - i % 4000) / 200)
+    frames += struct.pack("<h", int(9000 * env * math.sin(2 * math.pi * hz * i / 8000)))
+with wave.open(sys.argv[1], "wb") as w:
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000); w.writeframes(bytes(frames))
+PY
 chmod 700 "$LAB_RUN_DIR" "$LAB_STORE_DIR"
 FIXTURE="$TEL/tests/fixtures/merhaba-robot-1.wav"
 SOCK="$LAB_RUN_DIR/telephony.sock"
@@ -88,9 +105,9 @@ done
 log "project $PROJECT: building images"
 "${DC[@]}" build -q
 
-log "audio regression tests inside the telephony image"
+log "audio, atmosphere and segment tests inside the telephony image (real sox)"
 docker run --rm --entrypoint python3 -u "$LAB_UID:$LAB_GID" -w /opt/neith-telephony \
-  neith-telephony:lab -m unittest discover -s tests -p 'test_audio.py' 2>&1 | tail -3
+  neith-telephony:lab -m unittest discover -s tests -p 'test_[as]*.py' 2>&1 | tail -3
 
 health_registered() {
   python3 "$DAEMON" health --socket "$SOCK" 2>/dev/null \
@@ -226,6 +243,63 @@ log "inbound #: $ITEM"
 python3 "$DAEMON" ack --socket "$SOCK" --id "$(field "$ITEM" id)" >/dev/null
 export LAB_DTMF="" LAB_HANGUP_AFTER_S=1.5
 
+# --- segmented calls (ADR 019) --------------------------------------------------------------
+SEGMENTS='[{"tts":"Merhaba. Sana bir şey çalacağım."},{"audio":"clips/lab-clip.wav"},{"tts":"Beğendin mi? Evet için 1, hayır için 2."},{"collect":{"max_digits":1,"timeout_s":8,"valid":"12"}},{"tts":"Tamam."}]'
+seg_call() { # id -> prints response JSON
+  python3 "$DAEMON" call --socket "$SOCK" --endpoint lab-1 --segments "$SEGMENTS" \
+    --preset robot-1 --pre-silence-ms "$PRE_SILENCE_MS" --ring-timeout-s 20 --max-call-s 60 \
+    --atmosphere line --id "$1"
+}
+seg() { # json index key
+  python3 -c "import json,sys; print(json.loads(sys.argv[1])['segments'][int(sys.argv[2])][sys.argv[3]])" "$1" "$2" "$3"
+}
+SEG_ID="lab-seg-$$"
+INFO="$("${DC[@]}" exec -T -u "$LAB_UID:$LAB_GID" telephony python3 /opt/neith-telephony/neith-telephony.py \
+  render --preset robot-1 --pre-silence-ms "$PRE_SILENCE_MS" --atmosphere line --seed "$SEG_ID" \
+  --segments "$SEGMENTS" --media-dir /media --out /run/neith/seg-ref.wav)"
+# The collect window opens after the pre-silence, the greeting, the clip and the question.
+COLLECT_AT_MS="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(int(sys.argv[2]) + sum(s["audio_ms"] for s in d["segments"][:3]))' "$INFO" "$PRE_SILENCE_MS")"
+CLIP_AT_MS="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(int(sys.argv[2]) + d["segments"][0]["audio_ms"])' "$INFO" "$PRE_SILENCE_MS")"
+PRESS_MS=$((COLLECT_AT_MS + 2000))
+log "segments: rendered $INFO; pressing 1 at ${PRESS_MS} ms (window opens at ${COLLECT_AT_MS} ms)"
+
+export LAB_DTMF=1 LAB_DTMF_AT_S="$(python3 -c "print($PRESS_MS / 1000)")"
+start_mode answer
+RESP="$(seg_call "$SEG_ID")"
+log "segments, press 1: $RESP"
+[ "$(field "$RESP" outcome)" = answered ] || fail "segments: expected answered"
+[ "$(field "$RESP" error)" = None ] || fail "segments: unexpected error"
+[ "$(field "$RESP" collected)" = 1 ] || fail "segments: expected collected 1"
+[ "$(field "$RESP" audio_sha256)" = "$(sha256sum "$LAB_RUN_DIR/seg-ref.wav" | cut -d' ' -f1)" ] \
+  || fail "segments: call audio differs from the rendered reference"
+W_START="$(seg "$RESP" 3 start_ms)"; W_END="$(seg "$RESP" 3 end_ms)"
+[ "$W_START" -le $((PRESS_MS + 300)) ] && [ "$PRESS_MS" -le $((W_START + 8000)) ] \
+  || fail "segments: the press at $PRESS_MS ms was not inside the window ($W_START ms)"
+[ $((W_END - W_START)) -lt 6000 ] || fail "segments: window not cut short by the press"
+[ "$(seg "$RESP" 4 start_ms)" != None ] || fail "segments: closing tts not played"
+"${DC[@]}" logs softphone 2>/dev/null | grep -q '"dtmf"' || fail "segments: softphone sent no DTMF"
+
+export LAB_DTMF=""
+start_mode answer
+RESP="$(seg_call "$SEG_ID-2")"
+log "segments, no press: $RESP"
+[ "$(field "$RESP" outcome)" = answered ] || fail "segments no press: expected answered"
+[ "$(field "$RESP" error)" = None ] || fail "segments no press: unexpected error"
+[ "$(field "$RESP" collected)" = "" ] || fail "segments no press: expected empty collected"
+W_START="$(seg "$RESP" 3 start_ms)"; W_END="$(seg "$RESP" 3 end_ms)"
+[ $((W_END - W_START)) -ge 7500 ] || fail "segments no press: window shorter than the timeout"
+
+export LAB_HANGUP_AFTER_S="$(python3 -c "print(($CLIP_AT_MS + 1500) / 1000)")"
+start_mode hangup
+RESP="$(seg_call "$SEG_ID-3")"
+log "segments, hang-up during the clip: $RESP"
+[ "$(field "$RESP" outcome)" = answered ] || fail "segments hangup: expected answered"
+[ "$(field "$RESP" error)" = hangup_during_message ] || fail "segments hangup: expected hangup_during_message"
+[ "$(field "$RESP" collected)" = "" ] || fail "segments hangup: expected empty collected"
+[ "$(seg "$RESP" 2 start_ms)" = None ] || fail "segments hangup: the question was reached"
+export LAB_HANGUP_AFTER_S=1.5
+if "${DC[@]}" logs telephony 2>/dev/null | grep -q "Beğendin"; then fail "segments: text in logs"; fi
+
 # --- softphone gone -------------------------------------------------------------------------
 "${DC[@]}" stop softphone >/dev/null 2>&1
 for _ in $(seq 1 45); do
@@ -237,4 +311,4 @@ log "unregistered: $RESP"
 [ "$(field "$RESP" outcome)" = unavailable ] || fail "unregistered: expected unavailable"
 [ "$(field "$RESP" error)" = endpoint_unregistered ] || fail "unregistered: expected endpoint_unregistered"
 
-log "PASS: answer (line), ignore -> no_answer, busy, hangup_during_message, inbound 9 + ack + restart, inbound 0#, unregistered -> unavailable"
+log "PASS: answer (line), ignore -> no_answer, busy, hangup_during_message, inbound 9 + ack + restart, inbound 0#, segments (press 1, no press, hang-up in clip), unregistered -> unavailable"

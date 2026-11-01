@@ -15,6 +15,8 @@ SPOOL=/var/spool/neith-in
 IN_MAX_S="${NEITH_INBOUND_MAX_S:-180}"
 IN_ATMO="${NEITH_INBOUND_ATMOSPHERE:-line}"
 TTS_ENGINE="${NEITH_TTS_ENGINE:-piper}"
+MEDIA="${NEITH_MEDIA_DIR-/media}"                    # read-only; audio segments (ADR 019)
+[ -n "$MEDIA" ] && [ ! -d "$MEDIA" ] && MEDIA=""
 case "$IN_MAX_S" in ''|*[!0-9]*) echo "NEITH_INBOUND_MAX_S must be a number of seconds" >&2; exit 2;; esac
 [ "$IN_MAX_S" -ge 5 ] && [ "$IN_MAX_S" -le 3600 ] || { echo "NEITH_INBOUND_MAX_S out of range (5..3600)" >&2; exit 2; }
 
@@ -106,6 +108,7 @@ python3 /opt/neith-telephony/neith-telephony.py serve \
   --socket "$SOCKET" --ami-port "$AMI_PORT" --endpoints "$ENDPOINTS" \
   --sounds-dir /usr/share/asterisk/sounds/neith \
   ${RECORDINGS:+--recordings-dir "$RECORDINGS"} --spool-dir "$SPOOL" \
+  ${MEDIA:+--media-dir "$MEDIA"} \
   --inbound-max-s "$IN_MAX_S" --inbound-atmosphere "$IN_ATMO" --tts-engine "$TTS_ENGINE" \
   ${NEITH_UID:+--socket-uid "$NEITH_UID"} ${NEITH_GID:+--socket-gid "$NEITH_GID"} &
 DAEMON_PID=$!

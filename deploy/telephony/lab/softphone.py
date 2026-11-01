@@ -4,7 +4,9 @@ baresip's ctrl_tcp interface (netstring JSON).
 
 Modes (env NEITH_LAB_MODE):
   answer  accept each incoming call after NEITH_LAB_ANSWER_DELAY_S seconds; the decoded call
-          audio is recorded and moved to /recordings/<UTC timestamp>.wav when the call ends
+          audio is recorded and moved to /recordings/<UTC timestamp>.wav when the call ends;
+          with NEITH_LAB_DTMF set, send those digits NEITH_LAB_DTMF_AT_S seconds after answer
+          (segmented calls, ADR 019)
   ignore  never answer (the caller's ring timeout ends the call -> no_answer)
   busy    reject each incoming call immediately (baresip sends 486 -> busy)
   hangup  answer like `answer`, then hang up after NEITH_LAB_HANGUP_AFTER_S seconds
@@ -192,6 +194,14 @@ def main():
                     ctrl.send("hangup")
                     emit(action="hung_up")
                 threading.Thread(target=owner_speaks, daemon=True).start()
+            if MODE in ("answer", "hangup") and DTMF:
+                def press():
+                    time.sleep(DTMF_AT_S)
+                    for digit in DTMF:
+                        ctrl.send("sndcode", digit)
+                        emit(action="dtmf", digit=digit)
+                        time.sleep(0.4)
+                threading.Thread(target=press, daemon=True).start()
             if MODE == "hangup":
                 def hang_up():
                     time.sleep(HANGUP_AFTER_S)
