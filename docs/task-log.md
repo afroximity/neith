@@ -120,3 +120,9 @@ Owner asked for a large batch with subagents. Specs written first (`docs/tasks/m
 - Four agents (T2 telephony inbound/atmosphere/TTS chain, S STT service, P structured output + openai-compatible + persona, C2 core inbound/disposition/dice/roles). Owner directive: vendor-neutral wording and pluggable local/cloud connectors for model, STT and TTS (memory + vision updated).
 - Integration: core `model.rs` shim replaced by `Output::Json`; `build_connector` with `[provider] base_url/model/api_key_env`; gateway unit restarted for schema support. `make check` 202 tests; acceptance two passes.
 - Live: `init.sh` created `var/recordings`; STT (`neith-stt`, CPU, `large-v3-turbo`), telephony and core rebuilt; HT802 FXS1 Off-hook Auto Dial `P71=700`, delay `P4045=0` (found in the device UI's `app.*.js`, written via `api.values.post`, verified, registration intact).
+
+## 2026-11-01 — Capabilities batch 1 merged and live
+
+- Owner asked for tools (web, reminders/cron, proactive alerts, music clips with "beğendin mi?") and no weather small talk; spec `docs/tasks/capabilities-batch1.md`, five agents (K tool loop, R jobs/proactive, S2 search, M media, T3 call segments).
+- Integration: merge conflicts in config/main/acceptance/docs resolved; missing brace fixed; `JobStore` bound to `Core::create_job/jobs/cancel_job`; weather test literal updated for R's new fields; telephony daemon now drops `text` when `segments` are present (core sends both); acceptance jobs block adjusted for tool-created jobs and loop-worded slips. `make check` passes; acceptance two passes.
+- Live: search, media, telephony, core rebuilt; live web search and a Tarkan clip verified through `machinectl tools call`.
