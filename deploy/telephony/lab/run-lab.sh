@@ -4,12 +4,17 @@
 #   1. builds and starts the telephony service (loopback only, no ht802-1) and the baresip
 #      softphone lab-1 under a unique Compose project,
 #   2. the audio regression tests inside the telephony image,
-#   3. answer mode: the call is answered, the recording shows the pre-message silence, then
-#      speech whose envelope matches the rendered reference, then the call ends,
+#   3. answer mode (atmosphere `line`): the call is answered, the recording shows the
+#      pre-message line hiss (no speech), then speech whose envelope matches the rendered
+#      reference, then the call ends,
 #   4. ignore mode: outcome no_answer after ring_timeout_s,
 #   5. busy mode: outcome busy,
 #   6. hangup mode (callee hangs up mid-message): answered + hangup_during_message,
-#   7. softphone stopped: unavailable + endpoint_unregistered.
+#   7. inbound (ADR 011): lab-1 dials 700, plays the fixture WAV as its microphone, presses 9
+#      and hangs up -> the inbox has one recording with keys "9", hangup_by caller, audio
+#      correlating with the fixture; ack empties the inbox, also after a service restart,
+#   8. inbound with `0#`: Neith ends the call on `#` -> keys "0#",
+#   9. softphone stopped: unavailable + endpoint_unregistered.
 # Usage: deploy/telephony/lab/run-lab.sh [--keep]   (--keep leaves the stack running)
 # Ports default away from a running production/spike PBX (5060/5038) and can be overridden.
 set -euo pipefail
@@ -36,8 +41,11 @@ PROJECT="neith-tlab-$(date +%s)-$$"
 WORK="$(mktemp -d /tmp/neith-tlab.XXXXXX)"  # short: AF_UNIX paths max 107 bytes
 export LAB_RUN_DIR="$WORK/run"
 export LAB_RECORDINGS_DIR="$WORK/recordings"
-mkdir -p "$LAB_RUN_DIR" "$LAB_RECORDINGS_DIR"
-chmod 700 "$LAB_RUN_DIR"
+export LAB_STORE_DIR="$WORK/store"
+export LAB_INBOUND_MAX_S="${LAB_INBOUND_MAX_S:-30}"
+mkdir -p "$LAB_RUN_DIR" "$LAB_RECORDINGS_DIR" "$LAB_STORE_DIR"
+chmod 700 "$LAB_RUN_DIR" "$LAB_STORE_DIR"
+FIXTURE="$TEL/tests/fixtures/merhaba-robot-1.wav"
 SOCK="$LAB_RUN_DIR/telephony.sock"
 DAEMON="$TEL/neith-telephony.py"
 AUDIOCHECK="$TEL/tests/audiocheck.py"
@@ -111,6 +119,18 @@ call() { # ring_timeout_s -> prints response JSON
 
 field() { python3 -c "import json,sys; print(json.loads(sys.argv[1]).get(sys.argv[2]))" "$1" "$2"; }
 
+inbox() { python3 "$DAEMON" inbox --socket "$SOCK" 2>/dev/null; }
+inbox_count() { inbox | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["items"]))' 2>/dev/null || echo -1; }
+first_item() { inbox | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["items"][0]))'; }
+
+wait_inbox() { # count timeout_s
+  for _ in $(seq 1 $(( $2 * 2 ))); do
+    [ "$(inbox_count)" = "$1" ] && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
 # --- answer ---------------------------------------------------------------------------------
 start_mode answer
 log "rendering the reference with the same pipeline"
@@ -118,8 +138,17 @@ log "rendering the reference with the same pipeline"
   render --preset robot-1 --pre-silence-ms "$PRE_SILENCE_MS" --text "$TEXT" \
   --out /run/neith/reference.wav >/dev/null
 REF_SHA="$(sha256sum "$LAB_RUN_DIR/reference.wav" | cut -d' ' -f1)"
-RESP="$(call 20)"
+CALL_ID="lab-answer-$$"
+"${DC[@]}" exec -T -u "$LAB_UID:$LAB_GID" telephony python3 /opt/neith-telephony/neith-telephony.py \
+  render --preset robot-1 --pre-silence-ms "$PRE_SILENCE_MS" --text "$TEXT" \
+  --atmosphere line --seed "$CALL_ID" --out /run/neith/reference-line.wav >/dev/null
+REF_LINE_SHA="$(sha256sum "$LAB_RUN_DIR/reference-line.wav" | cut -d' ' -f1)"
+[ "$REF_SHA" != "$REF_LINE_SHA" ] || fail "atmosphere line renders like none"
+RESP="$(python3 "$DAEMON" call --socket "$SOCK" --endpoint lab-1 --text "$TEXT" --preset robot-1 \
+  --pre-silence-ms "$PRE_SILENCE_MS" --ring-timeout-s 20 --max-call-s 60 --atmosphere line \
+  --id "$CALL_ID")"
 log "answer: $RESP"
+REF_SHA="$REF_LINE_SHA"
 [ "$(field "$RESP" outcome)" = answered ] || fail "answer mode: expected answered"
 [ "$(field "$RESP" error)" = None ] || fail "answer mode: unexpected error"
 [ "$(field "$RESP" audio_sha256)" = "$REF_SHA" ] || fail "answer mode: call audio differs from reference"
@@ -129,8 +158,8 @@ for _ in $(seq 1 20); do
 done
 REC="$(ls -t "$LAB_RECORDINGS_DIR"/*.wav 2>/dev/null | head -1)"
 [ -n "$REC" ] || fail "answer mode: no recording"
-CHECK="$(python3 "$AUDIOCHECK" compare --reference "$LAB_RUN_DIR/reference.wav" \
-  --recording "$REC" --pre-silence-ms "$PRE_SILENCE_MS")" || { log "$CHECK"; fail "answer mode: recording check"; }
+CHECK="$(python3 "$AUDIOCHECK" compare --reference "$LAB_RUN_DIR/reference-line.wav" \
+  --recording "$REC" --pre-silence-ms "$PRE_SILENCE_MS" --skip-head-ms 100)" || { log "$CHECK"; fail "answer mode: recording check"; }
 log "answer recording: $CHECK"
 
 # --- ignore ---------------------------------------------------------------------------------
@@ -154,6 +183,49 @@ log "hangup: $RESP"
 [ "$(field "$RESP" outcome)" = answered ] || fail "hangup mode: expected answered"
 [ "$(field "$RESP" error)" = hangup_during_message ] || fail "hangup mode: expected hangup_during_message"
 
+# --- inbound: the owner calls 700, speaks, presses 9, hangs up --------------------------------
+[ "$(inbox_count)" = 0 ] || fail "inbound: inbox not empty before the test"
+export LAB_DTMF=9 LAB_HANGUP_AFTER_S=6.5
+start_mode dial
+wait_inbox 1 40 || fail "inbound: no recording in the inbox"
+ITEM="$(first_item)"
+log "inbound: $ITEM"
+[ "$(field "$ITEM" keys)" = 9 ] || fail "inbound: expected keys 9"
+[ "$(field "$ITEM" hangup_by)" = caller ] || fail "inbound: expected hangup_by caller"
+[ "$(field "$ITEM" empty)" = False ] || fail "inbound: recording flagged empty"
+[ "$(field "$ITEM" endpoint)" = lab-1 ] || fail "inbound: expected endpoint lab-1"
+REC_ID="$(field "$ITEM" id)"
+MONTH="$(field "$ITEM" started_at | cut -c1-7)"
+STORED="$LAB_STORE_DIR/$MONTH/$REC_ID.wav"
+[ -f "$STORED" ] || fail "inbound: $STORED missing"
+[ "$(sha256sum "$STORED" | cut -d' ' -f1)" = "$(field "$ITEM" audio_sha256)" ] \
+  || fail "inbound: audio_sha256 mismatch"
+[ "$(stat -c %a "$LAB_STORE_DIR/$MONTH")" = 700 ] || fail "inbound: month folder not 0700"
+CHECK="$(python3 "$AUDIOCHECK" correlate --reference "$FIXTURE" --recording "$STORED")" \
+  || { log "$CHECK"; fail "inbound: recording does not match the fixture"; }
+log "inbound recording: $CHECK"
+ACK="$(python3 "$DAEMON" ack --socket "$SOCK" --id "$REC_ID")"
+[ "$(field "$ACK" ok)" = True ] || fail "inbound: ack failed: $ACK"
+[ "$(inbox_count)" = 0 ] || fail "inbound: inbox not empty after ack"
+"${DC[@]}" restart telephony >/dev/null 2>&1
+for _ in $(seq 1 60); do [ "$(inbox_count)" != -1 ] && break; sleep 0.5; done
+[ "$(inbox_count)" = 0 ] || fail "inbound: ack not persisted across a restart"
+log "inbound: ack persisted across a restart"
+if "${DC[@]}" logs telephony 2>/dev/null | grep -q "Merhaba"; then fail "inbound: text in logs"; fi
+
+# --- inbound with 0#: Neith ends the call on # ------------------------------------------------
+export LAB_DTMF="0#" LAB_HANGUP_AFTER_S=20
+start_mode dial
+wait_inbox 1 40 || fail "inbound #: no recording in the inbox"
+ITEM="$(first_item)"
+log "inbound #: $ITEM"
+[ "$(field "$ITEM" keys)" = "0#" ] || fail "inbound #: expected keys 0#"
+[ "$(field "$ITEM" hangup_by)" = caller ] || fail "inbound #: expected hangup_by caller"
+[ "$(field "$ITEM" duration_ms)" -lt 10000 ] || fail "inbound #: call not ended by #"
+"${DC[@]}" logs softphone 2>/dev/null | grep -q '"closed"' || fail "inbound #: call not closed"
+python3 "$DAEMON" ack --socket "$SOCK" --id "$(field "$ITEM" id)" >/dev/null
+export LAB_DTMF="" LAB_HANGUP_AFTER_S=1.5
+
 # --- softphone gone -------------------------------------------------------------------------
 "${DC[@]}" stop softphone >/dev/null 2>&1
 for _ in $(seq 1 45); do
@@ -165,4 +237,4 @@ log "unregistered: $RESP"
 [ "$(field "$RESP" outcome)" = unavailable ] || fail "unregistered: expected unavailable"
 [ "$(field "$RESP" error)" = endpoint_unregistered ] || fail "unregistered: expected endpoint_unregistered"
 
-log "PASS: answer, ignore -> no_answer, busy, hangup_during_message, unregistered -> unavailable"
+log "PASS: answer (line), ignore -> no_answer, busy, hangup_during_message, inbound 9 + ack + restart, inbound 0#, unregistered -> unavailable"

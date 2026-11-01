@@ -1,7 +1,7 @@
 # Softphone lab: the telephony service bound to loopback only (no device-LAN transport and
 # no ht802-1 endpoint, so the Harel phone can never be called from here) plus a baresip
-# softphone registered as lab-1. Driven by run-lab.sh, which sets every variable below and
-# a unique Compose project name.
+# softphone registered as lab-1, which also plays the owner (`dial` mode calls extension 700).
+# Driven by run-lab.sh, which sets every variable below and a unique Compose project name.
 services:
   telephony:
     build: ..
@@ -18,8 +18,13 @@ services:
       NEITH_RTP_END: "${LAB_RTP_END:?}"
       NEITH_UID: "${LAB_UID:?}"
       NEITH_GID: "${LAB_GID:?}"
+      NEITH_RECORDINGS_DIR: /recordings
+      NEITH_INBOUND_MAX_S: "${LAB_INBOUND_MAX_S:-30}"
+      NEITH_INBOUND_ATMOSPHERE: line
+      NEITH_TTS_ENGINE: piper
     volumes:
       - "${LAB_RUN_DIR:?}:/run/neith"
+      - "${LAB_STORE_DIR:?}:/recordings"
     stop_grace_period: 3s
   softphone:
     build: .
@@ -35,6 +40,11 @@ services:
       NEITH_LAB_SIP_LISTEN: "127.0.0.1:${LAB_PHONE_SIP_PORT:?}"
       NEITH_LAB_CTRL: "127.0.0.1:${LAB_PHONE_CTRL_PORT:?}"
       NEITH_LAB_RTP_PORTS: "${LAB_PHONE_RTP_PORTS:?}"
+      NEITH_LAB_DIAL: "700"
+      NEITH_LAB_PLAY_FILE: /fixtures/merhaba-robot-1.wav
+      NEITH_LAB_DTMF: "${LAB_DTMF:-}"
+      NEITH_LAB_DTMF_AT_S: "${LAB_DTMF_AT_S:-0.6}"
     volumes:
       - "${LAB_RECORDINGS_DIR:?}:/recordings"
+      - "../tests/fixtures:/fixtures:ro"
     stop_grace_period: 2s

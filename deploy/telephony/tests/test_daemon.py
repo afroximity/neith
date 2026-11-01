@@ -61,6 +61,8 @@ class FakeEngines(tel.Engines):
 
     def synthesize(self, engine, text, out_path):
         self.used.append(engine)
+        if engine == "elevenlabs":
+            return super().synthesize(engine, text, out_path)
         if engine == "piper" and self.fail_piper:
             raise tel.RenderError("piper: exit 1")
         write_tone(out_path, 10 * len(text), rate=22050)
@@ -88,7 +90,34 @@ class FakeAmi:
         self.sock.listen(8)
         self.port = self.sock.getsockname()[1]
         self.closed = False
+        self.conns = []           # send functions of open connections (events go to all)
+        self.channels = {}        # channel name -> Uniqueid (inbound tests)
+        self.redirects = []
+        self.sockets = []
+        self.on_end = None        # callback(uid) when a channel is hung up via AMI
         threading.Thread(target=self._accept, daemon=True).start()
+
+    def broadcast(self, msg):
+        for send in list(self.conns):
+            send(msg)
+
+    def drop_connections(self):
+        for conn in list(self.sockets):
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        self.sockets.clear()
+        self.conns.clear()
+
+    def end_channel(self, channel):
+        uid = self.channels.get(channel)
+        if uid is None:
+            return False
+        if self.on_end:
+            self.on_end(uid)
+        self.broadcast({"Event": "Hangup", "Uniqueid": uid, "Channel": channel, "Cause": "16"})
+        return True
 
     def close(self):
         self.closed = True
@@ -119,6 +148,8 @@ class FakeAmi:
             send(msg)
 
         conn.sendall(b"Asterisk Call Manager/9.0.0\r\n")
+        self.conns.append(send)
+        self.sockets.append(conn)
         buf = b""
         chan = {}
         while True:
@@ -127,6 +158,8 @@ class FakeAmi:
             except OSError:
                 return
             if not chunk:
+                if send in self.conns:
+                    self.conns.remove(send)
                 return
             buf += chunk
             while b"\r\n\r\n" in buf:
@@ -160,9 +193,16 @@ class FakeAmi:
                 elif action == "Hangup":
                     self.hangup_requests.append(d.get("Channel"))
                     send({"Response": "Success", "ActionID": aid})
-                    emit({"Event": "Hangup", "Uniqueid": chan.get("id"), "Cause": "16"})
+                    if not self.end_channel(d.get("Channel")):
+                        emit({"Event": "Hangup", "Uniqueid": chan.get("id"), "Cause": "16"})
+                elif action == "Redirect":
+                    self.redirects.append((d.get("Channel"), d.get("Context")))
+                    send({"Response": "Success", "ActionID": aid})
+                    self.end_channel(d.get("Channel"))
                 elif action == "Logoff":
                     send({"Response": "Goodbye", "ActionID": aid})
+                    if send in self.conns:
+                        self.conns.remove(send)
                     conn.close()
                     return
 
@@ -228,19 +268,23 @@ class ServerCase(unittest.TestCase):
             self.ami.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def start(self, ami=None, engines=None, ami_port=None):
+    def start(self, ami=None, engines=None, ami_port=None, inbound=False, inbound_max_s=60):
         self.ami = ami
         cfg = SimpleNamespace(
             socket=os.path.join(self.tmp, "run", "telephony.sock"), socket_uid=None,
             socket_gid=None, endpoints=self.endpoints,
             sounds_dir=os.path.join(self.tmp, "sounds"), ami_host="127.0.0.1",
             ami_port=ami_port or (ami.port if ami else 1), ami_user="neith",
-            ami_secret=SECRET)
+            ami_secret=SECRET, recordings_dir=os.path.join(self.tmp, "recordings"),
+            spool_dir=os.path.join(self.tmp, "spool") if inbound else None,
+            inbound_max_s=inbound_max_s)
         os.makedirs(cfg.sounds_dir, exist_ok=True)
         self.engines = engines or FakeEngines()
         self.server = tel.Telephony(cfg, self.engines)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.cfg = cfg
+        if inbound:
+            self.server.start_inbound()
 
     def send(self, req, raw=None):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -280,6 +324,7 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(out["caller_id"], "NEITH")
         self.assertEqual(out["pre_silence_ms"], 1200)
         self.assertEqual((out["ring_timeout_s"], out["max_call_s"]), (30, 90))
+        self.assertEqual((out["atmosphere"], out["engine"]), ("line", None))
 
     def test_text_is_one_clean_line(self):
         out = tel.validate_call(call_request(text="  Satır bir\nsatır\tiki\x07 "),
@@ -299,6 +344,8 @@ class ValidationTests(unittest.TestCase):
             "bad_pre_silence_ms": call_request(pre_silence_ms=-1),
             "bad_ring_timeout_s": call_request(ring_timeout_s=True),
             "bad_max_call_s": call_request(max_call_s=10_000),
+            "unknown_atmosphere": call_request(atmosphere="cathedral"),
+            "unknown_engine": call_request(engine="vendor-x"),
         }
         for code, req in cases.items():
             with self.subTest(code=code):
@@ -362,7 +409,9 @@ class HealthTests(ServerCase):
         self.start(FakeAmi())
         resp = self.send({"op": "health"})
         self.assertEqual(resp, {"ok": True, "registered": {"ht802-1": False, "lab-1": True},
-                                "engine": "piper", "error": None})
+                                "engine": "piper",
+                                "engines": {"elevenlabs": False, "piper": True, "espeak": True},
+                                "inbound": None, "error": None})
 
     def test_health_without_ami(self):
         self.start(None, engines=FakeEngines(piper_ok=False), ami_port=1)
@@ -381,8 +430,9 @@ class HealthTests(ServerCase):
 class CallTests(ServerCase):
     def test_answered(self):
         self.start(FakeAmi(scenario=answered()))
-        resp = self.call()
+        resp = self.call(atmosphere="none")
         self.assertEqual(resp["outcome"], "answered")
+        self.assertEqual((resp["engine"], resp["atmosphere"]), ("piper", "none"))
         self.assertIsNone(resp["error"])
         self.assertGreater(resp["ring_ms"], 100)
         self.assertGreater(resp["talk_ms"], 150)
@@ -464,7 +514,8 @@ class CallTests(ServerCase):
         resp = self.call(preset="nope")
         self.assertEqual(resp, {"id": call_request()["id"], "outcome": "invalid",
                                 "ring_ms": 0, "talk_ms": 0, "audio_sha256": None,
-                                "audio_ms": 0, "error": "unknown_preset"})
+                                "audio_ms": 0, "engine": None, "atmosphere": None,
+                                "error": "unknown_preset"})
         with contextlib.redirect_stderr(io.StringIO()):
             resp = self.send(None, raw=b"not json\n")
         self.assertEqual((resp["outcome"], resp["error"]), ("invalid", "malformed_request"))
@@ -503,6 +554,3 @@ class CallTests(ServerCase):
         originates = [f for f in self.ami.actions if ("Action", "Originate") in f]
         self.assertEqual(len(originates), 2)
 
-
-if __name__ == "__main__":
-    unittest.main()
