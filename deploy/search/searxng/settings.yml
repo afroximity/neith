@@ -1,0 +1,50 @@
+# SearXNG settings for Neith (ADR 017). Only the differences from the image's defaults; the
+# rest comes from use_default_settings. Mounted read-only and selected with
+# SEARXNG_SETTINGS_PATH. The instance has no published port: only the neith-search daemon on
+# the project network talks to it, so the limiter and public-instance features stay off.
+use_default_settings:
+  engines:
+    keep_only:
+      - duckduckgo
+      - brave
+      - startpage
+      - mojeek
+      - bing
+      - google
+      - qwant
+      - wikipedia
+      - bing news
+      - duckduckgo news
+
+general:
+  instance_name: "neith-search"
+  enable_metrics: false
+
+search:
+  safe_search: 1
+  autocomplete: ""
+  default_lang: "tr"
+  formats:
+    - json
+
+server:
+  bind_address: "0.0.0.0"
+  port: 8080
+  limiter: false
+  public_instance: false
+  image_proxy: false
+  method: "GET"
+
+outgoing:
+  request_timeout: 4.0
+  max_request_timeout: 8.0
+
+engines:
+  # Disabled in the upstream defaults; enabled here so a single blocked engine does not leave
+  # the result list empty. Results are merged and ranked by SearXNG.
+  - name: bing
+    disabled: false
+  - name: google
+    disabled: false
+  - name: wikipedia
+    display_type: ["infobox", "list"]
