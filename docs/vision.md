@@ -134,8 +134,10 @@ All questions so far were answered on 2026-10-31 and are recorded in section 4. 
 
 ## 6. Behaviour backlog (owner ideas, not scheduled)
 
+Capability layer (2026-11-01, [capabilities batch 1](tasks/capabilities-batch1.md)): Neith-owned tools for the model (web search/fetch via a self-hosted SearXNG, on-demand weather, memory search, reminders and cron-like jobs, music clips, "remember"), a proactive heartbeat with deterministic triggers (rain → "camları kapat"), and interactive call segments (TTS → clip → "Beğendin mi? 1/2" → keys). Weather is only mentioned when asked or when a proactive trigger fires. The owner will write a long behaviour backlog on top of this.
+
 The owner plans to add many small behaviours over time; each is one behaviour module on the M2 pattern (deterministic trigger, envelope from policy, provider only for wording), so none should need core changes.
 
-- **Music by phone (2026-10-31):** Neith calls, plays a short piece of music over the line (8 kHz phone audio suits the retro tone), then asks "Nasıl, beğendin mi?"; the answer comes by key (`1` yes, `2` no) or voice, and goes into memory as taste, which shapes later picks. Source idea: `yt-dlp`. Note: downloading from YouTube is against its terms even for personal use; alternatives are the owner's local library, Free Music Archive/Jamendo (CC-licensed) or internet radio. Decide when the behaviour is built.
+- **Music by phone (2026-10-31):** Neith calls, plays a short piece of music over the line (8 kHz phone audio suits the retro tone), then asks "Nasıl, beğendin mi?"; the answer comes by key (`1` yes, `2` no) or voice, and goes into memory as taste, which shapes later picks. Source: `yt-dlp` (owner's choice, opt-in source) and the local library. Note: downloading from YouTube is against its terms even for personal use; alternatives are the owner's local library, Free Music Archive/Jamendo (CC-licensed) or internet radio. Decide when the behaviour is built.
 - **Printer/instrument faults by phone** (above): minor, one behaviour among many.
 
