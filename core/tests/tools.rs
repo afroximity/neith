@@ -357,7 +357,14 @@ fn search_round_then_final_answer_is_printed_and_audited_without_text() {
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     assert!(offered.contains(&"web_search") && offered.contains(&"play_clip"));
-    assert!(schema["anyOf"].as_array().unwrap().len() > 5);
+    assert!(schema.get("anyOf").is_none());
+    assert!(
+        schema["properties"]["tool"]["enum"]
+            .as_array()
+            .unwrap()
+            .len()
+            > 5
+    );
     // Second round: the result is in `tool_results`, cut to 3 results.
     let results = &seen[1].0["tool_results"];
     assert_eq!(results[0]["tool"], "web_search");

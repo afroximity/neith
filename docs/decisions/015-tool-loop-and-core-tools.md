@@ -15,13 +15,13 @@ Owner decision 2026-11-01: weather is no longer injected into every prompt. It i
 `core/src/tools/` asks the configured connector, through ADR 013's `Output::Json`, for one object matching
 
 ```json
-{"type": "object", "anyOf": [<final>, <tool web_search>, <tool fetch_page>, …]}
+{"type": "object", "properties": {<final fields>, "action": "final|tool", "tool": <offered names>, "args": {}, "why": ""}}
 ```
 
 - **final branch** (first, so example-answering connectors such as `fake` answer at once): the caller's own answer schema (the phone disposition, or `{"text"}` in the compose step) plus `action: "final"` (optional, so an answer without `action` is final and pre-ADR-015 canned values still work), `jobs` (owner contexts: interface 2 job specs) and `media` (`{"clip_id"}`, only when a call could carry the answer).
 - **one tool branch per offered tool**: `{"action":"tool","tool":<const name>,"args":<the tool's own JSON schema>,"why":<≤200 chars>}`.
 
-A tool answer is re-checked by core (offered here, args valid against the tool schema; a lenient connector cannot smuggle anything past it), executed, and the model is asked again with `facts.tool_results` extended by `{round, tool, args, result}`. The result is cut to `[tools] max_result_bytes` (default 4 KiB; a longer one becomes `{"truncated": true, "partial": …}`). The offered tools travel in `facts.tools` as `{name, description}`; the schema carries their argument schemas. Every connector therefore sees the same thing: `fake` (example = final), `claude-code` (schema to `--json-schema`), `openai-compatible` (`response_format`, or the prompt alone with `none`). Endpoints that only accept flat strict schemas must run with `strict_schema = false` (root `anyOf`); `json_object` and `none` also work because the crate validates the answer.
+A tool answer is re-checked by core (offered here, args valid against the tool schema; a lenient connector cannot smuggle anything past it), executed, and the model is asked again with `facts.tool_results` extended by `{round, tool, args, result}`. The result is cut to `[tools] max_result_bytes` (default 4 KiB; a longer one becomes `{"truncated": true, "partial": …}`). The offered tools travel in `facts.tools` as `{name, description}`; the schema carries their argument schemas. Every connector therefore sees the same thing: `fake` (example = final), `claude-code` (schema to `--json-schema`), `openai-compatible` (`response_format`, or the prompt alone with `none`). Integration change (2026-11-01): the first live call failed because the `claude-code` connector's structured output rejects a top-level `anyOf` (`input_schema does not support oneOf, allOf, or anyOf at the top level`); several other providers' strict modes have the same rule. The loop schema is therefore one flat object with `action`, the final fields and `tool`/`args`/`why` side by side and nothing required at the top; core checks the chosen branch itself (tool args against the tool's schema, a final answer against the final branch) and treats a mismatch as `fallback_invalid`. The tool argument schemas travel in the schema's `description`.
 
 Limits (`[tools]`): `max_rounds` (4) tool rounds, `wall_s` (180) seconds of wall time. When a limit is reached (or less than 5 s are left) the model is asked **once** more with the final branch only and `facts.tools_exhausted = true`; anything but a valid final answer is the caller's deterministic fallback (phone: first offered printer, `Duydum. Not ettim.`; compose: the behaviour's fallback text). Each model call's deadline is the provider timeout, cut to the remaining wall time while tools are still offered. Before every model call and every slow tool the loop writes the health promise (`now + deadline + 5 s`, at most 305 s), as the compose step does.
 
@@ -44,7 +44,7 @@ Limits (`[tools]`): `max_rounds` (4) tool rounds, `wall_s` (180) seconds of wall
 | `list_jobs`, `cancel_job {id}` | owner | through `JobStore` |
 | `play_clip` `{query, seconds?, source?}` | any, only when a call could carry the answer | interface 4 `clip` (`start: auto`, `source` = arg or `[tools] media_source`); the clip is kept for the final `media` |
 
-`[tools] offer` narrows the set; `enabled = false` or `max_rounds = 0` means one final ask with no tools (the loop schema then has no `anyOf`).
+`[tools] offer` narrows the set; `enabled = false` or `max_rounds = 0` means one final ask with no tools (the final branch alone is sent).
 
 ### Jobs through a seam
 

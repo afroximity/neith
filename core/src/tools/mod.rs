@@ -3,7 +3,8 @@
 //! with every connector.
 //!
 //! Each round asks the configured connector for one JSON object matching
-//! `{"type":"object","anyOf":[final, tool_1, …]}`:
+//! one flat object (`action: final|tool`, the final fields and `tool`/`args`/`why`
+//! side by side; no top-level `anyOf`, see [`loop_schema`]):
 //! * `{"action":"tool","tool":"<name>","args":{…},"why":"…"}`: core checks the
 //!   tool is offered here and its args fit the tool's schema, runs it, and asks
 //!   again with `facts.tool_results` extended by `{round, tool, args, result}`
@@ -199,21 +200,56 @@ fn final_branch(req: &LoopRequest<'_>) -> Value {
     s
 }
 
-fn tool_branch(t: &Tool) -> Value {
-    json!({"type": "object", "additionalProperties": false,
-           "required": ["action", "tool", "args", "why"],
-           "properties": {"action": {"type": "string", "enum": ["tool"]},
-                          "tool": {"type": "string", "enum": [t.name]},
-                          "args": (t.args)(),
-                          "why": {"type": "string", "maxLength": 200}}})
+/// The loop schema: one flat object (no top-level `anyOf`/`oneOf`, which several
+/// connectors' structured-output modes reject). `action` is `final` (or absent)
+/// or `tool`; the final fields and the tool fields sit side by side and none is
+/// required at this level. Core checks the chosen branch itself: a tool request
+/// against the tool's args schema, a final answer against `final_branch`.
+pub fn loop_schema(final_branch: &Value, offered: &[Tool]) -> Value {
+    let mut props = final_branch["properties"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let names: Vec<&str> = offered.iter().map(|t| t.name).collect();
+    props.insert(
+        "action".into(),
+        json!({"type": "string", "enum": ["final", "tool"]}),
+    );
+    props.insert("tool".into(), json!({"type": "string", "enum": names}));
+    props.insert(
+        "args".into(),
+        json!({"type": "object", "description": "arguments of the chosen tool"}),
+    );
+    props.insert("why".into(), json!({"type": "string", "maxLength": 200}));
+    let required: Vec<Value> = final_branch["required"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let tools: Vec<Value> = offered
+        .iter()
+        .map(|t| json!({"tool": t.name, "args": (t.args)()}))
+        .collect();
+    json!({"type": "object", "additionalProperties": false, "properties": props,
+           "description": format!(
+               "Either action=\"tool\" with tool, args (matching that tool's schema) and why; \
+                or action=\"final\" with all of {}. Tool argument schemas: {}",
+               Value::Array(required), Value::Array(tools))})
 }
 
-/// The loop schema: the final branch first (so example-answering connectors
-/// answer), then one branch per offered tool.
-pub fn loop_schema(final_branch: &Value, offered: &[Tool]) -> Value {
-    let mut branches = vec![final_branch.clone()];
-    branches.extend(offered.iter().map(tool_branch));
-    json!({"type": "object", "anyOf": branches})
+/// Checks a flat-schema answer: a tool request needs `tool`, `args` and an
+/// offered name; a final answer must match the final branch.
+fn branch_ok(value: &Value, final_only: &Value) -> bool {
+    if value["action"] == "tool" {
+        value["tool"].is_string() && value["args"].is_object()
+    } else {
+        let mut v = value.clone();
+        if let Some(o) = v.as_object_mut() {
+            for k in ["tool", "args", "why"] {
+                o.remove(k);
+            }
+        }
+        schema::validate(&v, final_only).is_ok()
+    }
 }
 
 /// Result bounded to `max` bytes of JSON; a longer one is cut and flagged.
@@ -370,10 +406,19 @@ impl Core {
             out.provider_calls.push(call);
             out.connector = usage.connector.clone();
             out.outcome = usage.outcome.clone();
-            let Some(value) = value else {
+            let Some(mut value) = value else {
                 return Ok(out);
             };
+            if !branch_ok(&value, &final_only) {
+                out.outcome = "fallback_invalid".into();
+                return Ok(out);
+            }
             if value["action"] != "tool" {
+                if let Some(o) = value.as_object_mut() {
+                    for k in ["tool", "args", "why"] {
+                        o.remove(k);
+                    }
+                }
                 // Final (validated by the connector; re-checked by the caller).
                 self.final_jobs(&req, &value, event.as_deref(), &mut out)?;
                 out.value = Some(value);
@@ -583,18 +628,13 @@ mod tests {
         let example = schema::example(&s);
         assert_eq!(example["action"], "final");
         assert!(example["media"].is_null());
+        assert!(s.get("anyOf").is_none() && s.get("oneOf").is_none());
         assert!(schema::validate(&json!({"text": "a"}), &s).is_ok());
-        assert!(schema::validate(
-            &json!({"action": "tool", "tool": "weather", "args": {"when": "now"}, "why": ""}),
-            &s
-        )
-        .is_ok());
-        assert!(schema::validate(
-            &json!({"action": "tool", "tool": "weather", "args": {"when": "later"}, "why": ""}),
-            &s
-        )
-        .is_err());
-        assert!(schema::validate(&json!({"action": "tool", "text": "a"}), &s).is_err());
+        assert!(branch_ok(&json!({"text": "a"}), &f));
+        assert!(!branch_ok(&json!({"action": "final"}), &f));
+        let tool = json!({"action": "tool", "tool": "weather", "args": {"when": "now"}, "why": ""});
+        assert!(schema::validate(&tool, &s).is_ok() && branch_ok(&tool, &f));
+        assert!(!branch_ok(&json!({"action": "tool", "text": "a"}), &f));
         for t in catalog() {
             schema::check_schema(&(t.args)()).unwrap();
             assert!(crate::config::TOOL_NAMES.contains(&t.name));
