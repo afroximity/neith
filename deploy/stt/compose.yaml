@@ -1,0 +1,40 @@
+# Neith speech-to-text service (ADR 012). Run from the repo root:
+#   docker compose --env-file .env -f deploy/stt/compose.yaml up -d --build
+# GPU (needs the NVIDIA container toolkit on the host, see README):
+#   docker compose --env-file .env -f deploy/stt/compose.yaml -f deploy/stt/compose.gpu.yaml up -d --build
+# Serves var/run/stt.sock (mode 0600, NEITH_UID); reads var/recordings read-only. No ports are
+# published; outbound network is used only for the first model download and, if configured,
+# the openai-compatible engine.
+name: neith-stt
+services:
+  stt:
+    build:
+      context: .
+      args:
+        STT_CUDA: "0"
+    image: neith-stt:latest
+    restart: unless-stopped
+    environment:
+      NEITH_UID: "${NEITH_UID:?set in .env}"
+      NEITH_GID: "${NEITH_GID:?set in .env}"
+      NEITH_STT_ENGINE: "${NEITH_STT_ENGINE:-faster-whisper}"
+      NEITH_STT_FALLBACK: "${NEITH_STT_FALLBACK:-}"
+      NEITH_STT_LANGUAGE: "${NEITH_STT_LANGUAGE:-tr}"
+      NEITH_STT_DEVICE: "${NEITH_STT_DEVICE:-auto}"
+      NEITH_STT_MODEL: "${NEITH_STT_MODEL:-auto}"
+      NEITH_STT_COMPUTE_TYPE: "${NEITH_STT_COMPUTE_TYPE:-auto}"
+      NEITH_STT_CPU_THREADS: "${NEITH_STT_CPU_THREADS:-0}"
+      NEITH_STT_BEAM_SIZE: "${NEITH_STT_BEAM_SIZE:-5}"
+      NEITH_STT_VAD: "${NEITH_STT_VAD:-1}"
+      NEITH_STT_DOWNLOAD: "${NEITH_STT_DOWNLOAD:-1}"
+      NEITH_STT_BASE_URL: "${NEITH_STT_BASE_URL:-}"
+      NEITH_STT_HTTP_MODEL: "${NEITH_STT_HTTP_MODEL:-}"
+      NEITH_STT_API_KEY: "${NEITH_STT_API_KEY:-}"
+      NEITH_STT_USD_PER_MIN: "${NEITH_STT_USD_PER_MIN:-}"
+    volumes:
+      - ../../var/run:/run/neith
+      - ../../var/recordings:/recordings:ro
+      - models:/models
+    stop_grace_period: 5s
+volumes:
+  models:
