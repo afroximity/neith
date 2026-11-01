@@ -7,7 +7,10 @@ their envelopes over the reference's speech span is high. This tolerates G.711 q
 jitter-buffer shifts and sample-rate differences, but not different words or missing audio.
 
 CLI (used by lab/run-lab.sh):
-  audiocheck.py compare --reference REF.wav --recording REC.wav --pre-silence-ms 1200
+  audiocheck.py compare --reference REF.wav --recording REC.wav --pre-silence-ms 1200 \
+    [--skip-head-ms 100]     (outbound: what the callee heard; skip the answer click)
+  audiocheck.py correlate --reference FIXTURE.wav --recording STORED.wav
+                             (inbound: what Neith recorded from the caller)
 prints one JSON line and exits 0 if all checks pass, 1 otherwise.
 """
 
@@ -104,12 +107,13 @@ def leading_quiet_ms(env, threshold=SILENCE_RMS, frame_ms=FRAME_MS):
     return len(env) * frame_ms
 
 
-def compare(reference, recording, pre_silence_ms, min_corr):
+def compare(reference, recording, pre_silence_ms, min_corr, skip_head_ms=0):
     rr, rs = read_wav(reference)
     cr, cs = read_wav(recording)
     ref_env, rec_env = envelope(rr, rs), envelope(cr, cs)
     corr, lag = envelope_correlation(ref_env, rec_env)
-    quiet = leading_quiet_ms(rec_env)
+    skip = skip_head_ms // FRAME_MS
+    quiet = skip * FRAME_MS + leading_quiet_ms(rec_env[skip:])
     ref_ms = int(len(rs) * 1000 / rr)
     rec_ms = int(len(cs) * 1000 / cr)
     checks = {
@@ -122,6 +126,21 @@ def compare(reference, recording, pre_silence_ms, min_corr):
             "reference_ms": ref_ms, "recording_ms": rec_ms, "recording_rate": cr}
 
 
+def correlate(reference, recording, min_corr):
+    """Inbound check: the stored recording carries the caller's audio (envelope correlation
+    against the played file) and is about as long as it."""
+    rr, rs = read_wav(reference)
+    cr, cs = read_wav(recording)
+    corr, lag = envelope_correlation(envelope(rr, rs), envelope(cr, cs))
+    ref_ms = int(len(rs) * 1000 / rr)
+    rec_ms = int(len(cs) * 1000 / cr)
+    checks = {"speech_matches": corr >= min_corr,
+              "length": ref_ms - 1500 <= rec_ms <= ref_ms + 4000}
+    return {"ok": all(checks.values()), "checks": checks, "correlation": round(corr, 4),
+            "lag_ms": lag * FRAME_MS, "reference_ms": ref_ms, "recording_ms": rec_ms,
+            "recording_rate": cr}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -130,9 +149,17 @@ def main(argv=None):
     c.add_argument("--recording", required=True)
     c.add_argument("--pre-silence-ms", type=int, required=True)
     c.add_argument("--min-correlation", type=float, default=0.9)
+    c.add_argument("--skip-head-ms", type=int, default=0)
+    k = sub.add_parser("correlate")
+    k.add_argument("--reference", required=True)
+    k.add_argument("--recording", required=True)
+    k.add_argument("--min-correlation", type=float, default=0.9)
     args = parser.parse_args(argv)
-    result = compare(args.reference, args.recording, args.pre_silence_ms,
-                     args.min_correlation)
+    if args.command == "correlate":
+        result = correlate(args.reference, args.recording, args.min_correlation)
+    else:
+        result = compare(args.reference, args.recording, args.pre_silence_ms,
+                         args.min_correlation, args.skip_head_ms)
     print(json.dumps(result))
     return 0 if result["ok"] else 1
 

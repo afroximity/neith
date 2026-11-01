@@ -9,6 +9,10 @@ Modes (env NEITH_LAB_MODE):
   busy    reject each incoming call immediately (baresip sends 486 -> busy)
   hangup  answer like `answer`, then hang up after NEITH_LAB_HANGUP_AFTER_S seconds
           (mid-message -> answered with error hangup_during_message)
+  dial    the owner's side of an inbound call (ADR 011): once registered, dial
+          NEITH_LAB_DIAL (default 700) with NEITH_LAB_PLAY_FILE as the microphone, send the
+          DTMF digits NEITH_LAB_DTMF starting NEITH_LAB_DTMF_AT_S seconds after answer, and
+          hang up after NEITH_LAB_HANGUP_AFTER_S seconds (unless Neith ends the call first)
 
 Every event the controller acts on is printed as one JSON line on stdout; finished
 recordings are also appended to /recordings/calls.jsonl.
@@ -34,6 +38,10 @@ LISTEN = os.environ.get("NEITH_LAB_SIP_LISTEN", "127.0.0.1:5070")
 CTRL = os.environ.get("NEITH_LAB_CTRL", "127.0.0.1:5075")
 RTP_PORTS = os.environ.get("NEITH_LAB_RTP_PORTS", "10400-10499")
 RECORDINGS = os.environ.get("NEITH_LAB_RECORDINGS", "/recordings")
+DIAL = os.environ.get("NEITH_LAB_DIAL", "700")
+PLAY_FILE = os.environ.get("NEITH_LAB_PLAY_FILE", "")
+DTMF = os.environ.get("NEITH_LAB_DTMF", "")
+DTMF_AT_S = float(os.environ.get("NEITH_LAB_DTMF_AT_S", "0.6"))
 CONF = "/tmp/baresip"
 DUMPS = os.path.join(CONF, "dumps")
 
@@ -51,12 +59,13 @@ def write_config():
         w.setframerate(8000)
         # aufile hangs up at end of file, so the source must outlast any call (max_call_s).
         w.writeframes(b"\x00\x00" * 8000 * 660)
+    source = PLAY_FILE if MODE == "dial" else silence
     config = f"""poll_method epoll
 sip_listen {LISTEN}
 call_local_timeout 300
 call_max_calls 4
 audio_player alsa,null
-audio_source aufile,{silence}
+audio_source aufile,{source}
 audio_alert alsa,null
 rtp_ports {RTP_PORTS}
 net_interface 127.0.0.1
@@ -147,12 +156,18 @@ def main():
     ctrl = Ctrl(CTRL)
     emit(action="ready")
     answered_at = None
+    dialled = False
     for msg in ctrl.messages():
         if not msg.get("event"):
             continue
         kind = msg.get("type")
         if kind in ("REGISTER_OK", "REGISTER_FAIL"):
             emit(action=kind.lower())
+            if MODE == "dial" and kind == "REGISTER_OK" and not dialled:
+                dialled = True
+                host = REGISTRAR.split(":")[0]
+                ctrl.send("dial", f"sip:{DIAL}@{REGISTRAR}" if host else DIAL)
+                emit(action="dialling", number=DIAL)
         elif kind == "CALL_INCOMING":
             emit(action="incoming", peer=msg.get("peeruri"))
             if MODE == "busy":
@@ -166,6 +181,17 @@ def main():
         elif kind == "CALL_ESTABLISHED":
             answered_at = time.time()
             emit(action="established")
+            if MODE == "dial":
+                def owner_speaks():
+                    time.sleep(DTMF_AT_S)
+                    for digit in DTMF:
+                        ctrl.send("sndcode", digit)
+                        emit(action="dtmf", digit=digit)
+                        time.sleep(0.4)
+                    time.sleep(max(0.0, HANGUP_AFTER_S - DTMF_AT_S - 0.4 * len(DTMF)))
+                    ctrl.send("hangup")
+                    emit(action="hung_up")
+                threading.Thread(target=owner_speaks, daemon=True).start()
             if MODE == "hangup":
                 def hang_up():
                     time.sleep(HANGUP_AFTER_S)

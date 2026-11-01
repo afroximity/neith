@@ -15,6 +15,7 @@ regenerate the fixture deliberately (README) after reviewing such a change.
 
 import hashlib
 import importlib.util
+import math
 import os
 import shutil
 import sys
@@ -34,6 +35,9 @@ FIXTURE = os.path.join(HERE, "fixtures", "merhaba-robot-1.wav")
 FIXTURE_TEXT = "Merhaba Oğuzhan. Ben Neith. Saat dokuz, hava açık."
 FIXTURE_PRESET = "robot-1"
 FIXTURE_PRE_SILENCE_MS = 1200
+FIXTURE_SEED = "fixture"  # the daemon seeds the atmosphere with the request id
+ATMOSPHERE_FIXTURES = {a: os.path.join(HERE, "fixtures", f"merhaba-robot-1-{a}.wav")
+                       for a in ("line", "old-line", "ominous")}
 PIPER = "/opt/piper/piper"
 VOICE = "/opt/neith-voice/voice.onnx"
 
@@ -59,6 +63,27 @@ class AudioRegression(unittest.TestCase):
             if sha(out) != sha(FIXTURE):
                 result = audiocheck.compare(FIXTURE, out, FIXTURE_PRE_SILENCE_MS, 0.98)
                 self.fail(f"pipeline output differs from fixture; envelope check: {result}")
+
+    def test_atmosphere_fixtures_byte_identical(self):
+        """One fixture per atmosphere profile (ADR 011): click, line hiss under the speech
+        and around it, end click; seeded, so the bytes are stable."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for atmosphere, fixture in ATMOSPHERE_FIXTURES.items():
+                with self.subTest(atmosphere=atmosphere):
+                    out = os.path.join(tmp, atmosphere + ".wav")
+                    engines = tel.Engines(piper=PIPER, voice=VOICE)
+                    info = tel.render(engines, FIXTURE_TEXT, FIXTURE_PRESET,
+                                      FIXTURE_PRE_SILENCE_MS, out, atmosphere=atmosphere,
+                                      seed=FIXTURE_SEED)
+                    self.assertEqual((info["engine"], info["atmosphere"]),
+                                     ("piper", atmosphere))
+                    if sha(out) != sha(fixture):
+                        result = audiocheck.compare(fixture, out, 0, 0.98)
+                        self.fail(f"{atmosphere}: output differs from fixture; {result}")
+                    rate, samples = audiocheck.read_wav(fixture)
+                    head = samples[int(rate * 0.1):int(rate * 1.1)]
+                    level = 20 * math.log10(math.sqrt(sum(x * x for x in head) / len(head)))
+                    self.assertTrue(-45 <= level <= -38, (atmosphere, level))
 
     def test_format_and_silence(self):
         rate, samples = audiocheck.read_wav(FIXTURE)

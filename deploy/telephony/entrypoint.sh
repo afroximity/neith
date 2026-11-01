@@ -10,6 +10,13 @@ AMI_PORT="${NEITH_AMI_PORT:-5038}"
 RTP_START="${NEITH_RTP_START:-10000}"
 RTP_END="${NEITH_RTP_END:-10100}"
 SOCKET="${NEITH_TELEPHONY_SOCKET:-/run/neith/telephony.sock}"
+RECORDINGS="${NEITH_RECORDINGS_DIR-/recordings}"     # empty disables inbound recording
+SPOOL=/var/spool/neith-in
+IN_MAX_S="${NEITH_INBOUND_MAX_S:-180}"
+IN_ATMO="${NEITH_INBOUND_ATMOSPHERE:-line}"
+TTS_ENGINE="${NEITH_TTS_ENGINE:-piper}"
+case "$IN_MAX_S" in ''|*[!0-9]*) echo "NEITH_INBOUND_MAX_S must be a number of seconds" >&2; exit 2;; esac
+[ "$IN_MAX_S" -ge 5 ] && [ "$IN_MAX_S" -le 3600 ] || { echo "NEITH_INBOUND_MAX_S out of range (5..3600)" >&2; exit 2; }
 
 host_of() { echo "${1%:*}"; }
 case "$LAN_BIND$LO_BIND" in *0.0.0.0*) echo "refusing to bind SIP to 0.0.0.0" >&2; exit 2;; esac
@@ -81,12 +88,16 @@ allowmultiplelogin=yes
 secret=$NEITH_AMI_SECRET
 deny=0.0.0.0/0.0.0.0
 permit=127.0.0.1/255.255.255.255
-read=system,call,user,reporting
+read=system,call,user,reporting,dtmf
 write=system,call,originate,reporting
 writetimeout=5000
 EOF
 
 printf '[general]\nrtpstart=%s\nrtpend=%s\n' "$RTP_START" "$RTP_END" > /etc/asterisk/rtp.conf
+# The dialplan's backstop limit is 15 s above the daemon's, which ends the call itself.
+mkdir -p "$SPOOL" && chmod 700 "$SPOOL"
+printf 'NEITH_IN_SPOOL=%s\nNEITH_IN_MAX_S=%s\n' "$SPOOL" "$((IN_MAX_S + 15))" \
+  > /etc/asterisk/neith-globals.conf
 chmod 600 /etc/asterisk/pjsip.conf /etc/asterisk/manager.conf
 
 asterisk -f &
@@ -94,6 +105,8 @@ AST_PID=$!
 python3 /opt/neith-telephony/neith-telephony.py serve \
   --socket "$SOCKET" --ami-port "$AMI_PORT" --endpoints "$ENDPOINTS" \
   --sounds-dir /usr/share/asterisk/sounds/neith \
+  ${RECORDINGS:+--recordings-dir "$RECORDINGS"} --spool-dir "$SPOOL" \
+  --inbound-max-s "$IN_MAX_S" --inbound-atmosphere "$IN_ATMO" --tts-engine "$TTS_ENGINE" \
   ${NEITH_UID:+--socket-uid "$NEITH_UID"} ${NEITH_GID:+--socket-gid "$NEITH_GID"} &
 DAEMON_PID=$!
 

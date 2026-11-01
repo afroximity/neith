@@ -3,6 +3,8 @@
 # Host network: the HT802 on the device LAN must reach SIP/RTP on 10.10.10.1 directly.
 # SIP binds 10.10.10.1:5060 (ht802-1) and 127.0.0.1:5060 (lab-1) only; AMI 127.0.0.1:5038
 # only. The core talks to the daemon through var/run/telephony.sock (mode 0600, NEITH_UID).
+# Inbound recordings (extension 700) land in var/recordings/<YYYY-MM>/ (ADR 011); calls in
+# progress are spooled in the `incoming` volume, so a restart mid-call loses nothing.
 # Stop the spike first (deploy/pbx-spike): both want 10.10.10.1:5060 and 127.0.0.1:5038.
 name: neith-telephony
 services:
@@ -22,9 +24,19 @@ services:
       NEITH_RTP_END: "${NEITH_RTP_END:-10100}"
       NEITH_UID: "${NEITH_UID:?set in .env}"
       NEITH_GID: "${NEITH_GID:?set in .env}"
+      NEITH_INBOUND_MAX_S: "${NEITH_INBOUND_MAX_S:-180}"
+      NEITH_INBOUND_ATMOSPHERE: "${NEITH_INBOUND_ATMOSPHERE:-line}"
+      NEITH_TTS_ENGINE: "${NEITH_TTS_ENGINE:-piper}"
+      NEITH_ELEVENLABS_API_KEY: "${NEITH_ELEVENLABS_API_KEY:-}"
+      NEITH_ELEVENLABS_VOICE_ID: "${NEITH_ELEVENLABS_VOICE_ID:-}"
+      NEITH_ELEVENLABS_MODEL: "${NEITH_ELEVENLABS_MODEL:-}"
+      NEITH_ELEVENLABS_LANGUAGE: "${NEITH_ELEVENLABS_LANGUAGE:-}"
     volumes:
       - ../../var/run:/run/neith
+      - ../../var/recordings:/recordings
       - astdb:/var/lib/neith-astdb
+      - incoming:/var/spool/neith-in
     stop_grace_period: 5s
 volumes:
   astdb:
+  incoming:

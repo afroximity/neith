@@ -1,5 +1,6 @@
-# Neith telephony service (M4/M5, ADR 009): Asterisk 20 + Piper Turkish TTS + espeak-ng
-# fallback + sox, and the neith-telephony daemon (Unix socket, NDJSON). Started from the
+# Neith telephony service (M4/M5, ADR 009 and 011): Asterisk 20 + Piper Turkish TTS +
+# espeak-ng fallback (+ an optional cloud TTS connector) + sox, and the neith-telephony daemon
+# (Unix socket, NDJSON; outbound calls, inbound recordings). Started from the
 # 2026-10-31 spike in deploy/pbx-spike/.
 #
 # Every downloaded artifact is pinned by SHA-256; the build fails on any mismatch.
@@ -35,5 +36,5 @@ COPY entrypoint.sh /entrypoint.sh
 COPY neith-telephony.py /opt/neith-telephony/neith-telephony.py
 COPY tests/ /opt/neith-telephony/tests/
 RUN chmod +x /entrypoint.sh /opt/neith-telephony/neith-telephony.py \
-    && mkdir -p /usr/share/asterisk/sounds/neith /var/lib/neith-astdb
+    && mkdir -p /usr/share/asterisk/sounds/neith /var/lib/neith-astdb /var/spool/neith-in
 ENTRYPOINT ["/entrypoint.sh"]
