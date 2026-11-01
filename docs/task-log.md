@@ -126,3 +126,9 @@ Owner asked for a large batch with subagents. Specs written first (`docs/tasks/m
 - Owner asked for tools (web, reminders/cron, proactive alerts, music clips with "beğendin mi?") and no weather small talk; spec `docs/tasks/capabilities-batch1.md`, five agents (K tool loop, R jobs/proactive, S2 search, M media, T3 call segments).
 - Integration: merge conflicts in config/main/acceptance/docs resolved; missing brace fixed; `JobStore` bound to `Core::create_job/jobs/cancel_job`; weather test literal updated for R's new fields; telephony daemon now drops `text` when `segments` are present (core sends both); acceptance jobs block adjusted for tool-created jobs and loop-worded slips. `make check` passes; acceptance two passes.
 - Live: search, media, telephony, core rebuilt; live web search and a Tarkan clip verified through `machinectl tools call`.
+
+## 2026-11-01 — Tool loop: flat output schema
+
+- Owner's phone question (key 9) got the fallback reply: the live connector rejected the loop schema (`input_schema does not support oneOf, allOf, or anyOf at the top level`).
+- `core/src/tools/mod.rs`: `loop_schema` is a flat object (`action`, `tool`, `args`, `why` + final fields); `branch_ok` validates the chosen branch in Core. Tests and ADR 015 updated; `make check` passed; core rebuilt.
+- Live: dashboard question about the week's Beşiktaş match → 4 tool calls (search/fetch ×2), composed ok, printed. Loop hit `max_rounds` 4.
