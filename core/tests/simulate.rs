@@ -67,13 +67,29 @@ fn basic_week_passes_all_exit_criteria() {
     assert_eq!(x["delivered_owner_reply"], 7);
     assert_eq!(x["delivered_daily_summary"], 7);
     assert_eq!(x["delivered_pattern_notice"], 2);
+    // ADR 016: the Thursday reminder (lead + occurrence) and Friday's cron job;
+    // one rain alert for a five-hour rainy afternoon, not five.
+    assert_eq!(x["delivered_job_fire"], 3);
+    assert_eq!(x["delivered_proactive_alert"], 1);
+    assert_eq!(days[3]["behaviours_delivered"]["proactive_alert"], 1);
+    assert_eq!(days[3]["behaviours_delivered"]["job_fire"], 2);
+    assert_eq!(days[4]["behaviours_delivered"]["job_fire"], 1);
+    assert_eq!(r["jobs_created"], 2);
     // Tuesday 02:10 (water) and Saturday 01:00 (smoke).
     assert_eq!(x["delivered_urgent_in_quiet_hours"], 2);
     // Deferred owner messages: Monday 23:30, Thursday 23:50 and Friday 07:59.
     assert_eq!(x["delivered_after_deferral"], 3);
     // The report carries no message text.
     let text = r.to_string();
-    for word in ["Mutfak", "musluğu", "toplantı", "Kahve", "Duman"] {
+    for word in [
+        "Mutfak",
+        "musluğu",
+        "toplantı",
+        "Kahve",
+        "Duman",
+        "hekimi",
+        "Çöpleri",
+    ] {
         assert!(!text.contains(word), "{word}");
     }
 }

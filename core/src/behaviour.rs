@@ -358,7 +358,57 @@ pub fn fallback_text(behaviour: &str, facts: &Value) -> String {
             }
             text
         }
+        "job_fire" => job_fallback(facts),
+        "proactive_alert" => alert_fallback(facts),
         _ => "Neith".into(),
+    }
+}
+
+/// Fallback of a job firing: the title, when, and how far ahead.
+fn job_fallback(facts: &Value) -> String {
+    let title = facts["title"].as_str().unwrap_or("");
+    let at = facts["at_local"].as_str().unwrap_or("");
+    let mut text = match facts["lead_tr"].as_str() {
+        Some(lead) => format!("Hatırlatma: {title}\n{lead} sonra ({at})."),
+        None => format!("Hatırlatma: {title}\n{at}."),
+    };
+    if facts["late"] == true {
+        text.push_str("\nGeç kaldım.");
+    }
+    text
+}
+
+/// Fallback of a proactive alert: one short line per trigger.
+fn alert_fallback(facts: &Value) -> String {
+    let lines: Vec<String> = facts["alerts"]
+        .as_array()
+        .map(|alerts| {
+            alerts
+                .iter()
+                .map(|a| match a["trigger"].as_str().unwrap_or("") {
+                    "rain" => match a["kind"].as_str() {
+                        Some("storm") => "Fırtına geliyor. Camları kapat.".to_owned(),
+                        Some("snow") => "Kar geliyor. Camları kapat.".to_owned(),
+                        _ => "Yağmur geliyor. Camları kapat.".to_owned(),
+                    },
+                    "wind" => format!("Rüzgâr sertleşiyor ({} km/sa).", a["speed_kmh"]),
+                    "heat" => format!("Hava çok sıcak ({}°C). Su iç.", a["temperature_c"]),
+                    "frost" => format!("Don var ({}°C).", a["temperature_c"]),
+                    "job_tomorrow" => format!(
+                        "Yarın: {} ({}).",
+                        a["title"].as_str().unwrap_or(""),
+                        a["at_local"].as_str().unwrap_or("")
+                    ),
+                    _ => String::new(),
+                })
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if lines.is_empty() {
+        "Neith".into()
+    } else {
+        lines.join("\n")
     }
 }
 

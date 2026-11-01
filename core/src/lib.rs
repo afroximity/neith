@@ -18,9 +18,11 @@ pub mod dashboard;
 pub mod demo;
 pub mod inbound;
 pub mod instruments;
+pub mod jobs;
 pub mod memory;
 pub mod model;
 pub mod policy;
+pub mod proactive;
 pub mod simulate;
 pub mod stt;
 pub mod weather;
@@ -29,6 +31,7 @@ pub use clock::{Clock, VirtualClock};
 pub use config::RuntimeConfig;
 pub use demo::{preview, PreviewOutcome, Scenario};
 pub use instruments::{CallDefaults, Instrument, Limits, Registry};
+pub use jobs::{CreatedBy, Job, JobFilter, JobKind, JobSpec, JobState};
 pub use policy::{Check, PolicyDecision, Verdict};
 fn unavailable_reason(class: ChannelClass) -> &'static str {
     match class {
@@ -273,7 +276,7 @@ enum Claimed {
 }
 
 /// Database schema written and accepted by this binary (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 const HOUR: i64 = 3_600;
 const DAY: i64 = 86_400;
 
@@ -379,6 +382,8 @@ pub struct Scheduled {
     pub retention: Option<Value>,
     /// Behaviour events created by this call: `(event_id, behaviour, decision)`.
     pub behaviours: Vec<(String, &'static str, &'static str)>,
+    /// Jobs handled by this call (ADR 016): one summary each, no text.
+    pub jobs: Vec<Value>,
 }
 /// `body, state, decision, instrument, next_attempt_at, policy, receipt`.
 type ExplainRow = (
@@ -452,6 +457,9 @@ impl Core {
         }
         if version < 6 {
             tx.execute_batch(include_str!("../migrations/006_recordings.sql"))?;
+        }
+        if version < 7 {
+            tx.execute_batch(include_str!("../migrations/007_jobs.sql"))?;
         }
         tx.commit()?;
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
@@ -649,16 +657,23 @@ impl Core {
         let quiet = self.config.is_quiet(now);
         let row: Option<(String, String, String, u32)> = {
             let mut stmt = tx.prepare(&format!(
-                "SELECT event_id,request,instrument,(SELECT count(*) FROM attempts a WHERE a.event_id=e.event_id),behaviour \
-                 FROM events e WHERE {DUE} ORDER BY rowid"
+                "SELECT event_id,request,instrument,(SELECT count(*) FROM attempts a WHERE a.event_id=e.event_id),behaviour,\
+                 json_extract(body,'$.urgency') FROM events e WHERE {DUE} ORDER BY rowid"
             ))?;
             let mut rows = stmt.query([now.timestamp()])?;
             let mut found = None;
             while let Some(r) = rows.next()? {
                 let instrument: String = r.get(2)?;
-                let quiet_call = quiet
-                    && r.get::<_, Option<String>>(4)?.as_deref() == Some(inbound::PHONE_REPLY)
-                    && registry.get(&instrument).is_some_and(Instrument::is_call);
+                // Job and alert calls likewise wait unless urgent (ADR 016).
+                let behaviour = r.get::<_, Option<String>>(4)?;
+                let urgent = r.get::<_, Option<String>>(5)?.as_deref() == Some("urgent");
+                let waits = match behaviour.as_deref() {
+                    Some(inbound::PHONE_REPLY) => true,
+                    Some("job_fire" | "proactive_alert") => !urgent,
+                    _ => false,
+                };
+                let quiet_call =
+                    quiet && waits && registry.get(&instrument).is_some_and(Instrument::is_call);
                 if !quiet_call && !held.contains(&instrument) && lane.admits(registry, &instrument)
                 {
                     found = Some((r.get(0)?, r.get(1)?, instrument, r.get(3)?));
@@ -906,6 +921,8 @@ impl Core {
             && !deferred_due(&self.conn)?
             && !memory::retention_due(&self.conn, &self.config, now)?
             && behaviour::summary_due(&self.conn, &self.config, now)?.is_none()
+            && !jobs::due(&self.conn, now)?
+            && !proactive::due(&self.conn, &self.config, now)?
         {
             return Ok(Scheduled::default());
         }
@@ -959,8 +976,10 @@ impl Core {
         if memory::retention_due(&tx, &self.config, now)? {
             let mut counts = memory::retention_pass(&tx, &self.config, now)?;
             let deleted = inbound::retention(&tx, &self.recordings, &self.config, now)?;
+            let jobs_deleted = jobs::retention(&tx, &self.config, now)?;
             if counts.is_object() {
                 counts["recordings_deleted"] = json!(deleted);
+                counts["jobs_deleted"] = json!(jobs_deleted);
             }
             out.retention = Some(counts);
         }
@@ -995,6 +1014,12 @@ impl Core {
         if let Some(day) = behaviour::summary_due(&tx, &self.config, now)? {
             let (id, decision) = behaviour::daily_summary(&tx, &self.config, now, day, registry)?;
             out.behaviours.push((id, "daily_summary", decision));
+        }
+        out.jobs = jobs::run_due(&tx, &self.config, now, registry)?;
+        if proactive::due(&tx, &self.config, now)? {
+            if let Some((id, decision)) = proactive::check(&tx, &self.config, now, registry)? {
+                out.behaviours.push((id, "proactive_alert", decision));
+            }
         }
         tx.commit()?;
         Ok(out)
@@ -1074,6 +1099,11 @@ impl Core {
         let referenced_episodes = memory::episodes_by_id(&self.conn, &referenced)?;
         let provider_calls = behaviour::provider_calls_of(&self.conn, event_id)?;
         let recording = self.recording_of(event_id)?;
+        // A job firing names its job (metadata only, ADR 016).
+        let job = match (&event.thread_id, event.event_type == policy::JOB_FIRE) {
+            (Some(id), true) => jobs::get(&self.conn, &id.to_string())?.map(|j| j.redacted()),
+            _ => None,
+        };
         Ok(Some(json!({
             "event": {"event_id":event.event_id,"event_type":event.event_type,"source":event.source,
                       "created_at":event.created_at,"thread_id":event.thread_id,"privacy":event.privacy,
@@ -1083,7 +1113,7 @@ impl Core {
             "policy": parse(policy)?, "fingerprints": fingerprints, "audit": audit,
             "attempts": attempts, "receipt": parse(receipt)?, "memory": parse(memory)?,
             "episodes": episodes, "referenced_episodes": referenced_episodes,
-            "provider_calls": provider_calls, "recording": recording,
+            "provider_calls": provider_calls, "recording": recording, "job": job,
         })))
     }
     pub fn pause(&mut self, paused: bool) -> Result<()> {

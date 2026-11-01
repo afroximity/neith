@@ -19,13 +19,14 @@
 //!
 //! The report holds codes, counts and event IDs, never message text.
 use crate::{
-    config::RuntimeConfig, demo::sha256_hex, policy, weather::SqliteCache, Core, Registry,
+    config::RuntimeConfig, demo::sha256_hex, jobs::CreatedBy, policy, weather::SqliteCache, Core,
+    JobSpec, Registry,
 };
 use anyhow::{anyhow, ensure, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Utc};
 use neith_contracts::*;
 use neith_providers::{ErrorKind, Fake, Provider};
-use neith_weather::{Cache, WeatherReading};
+use neith_weather::{Cache, HourlyForecast, WeatherReading};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -65,6 +66,16 @@ pub enum ProviderState {
     Up,
 }
 
+/// The canned weather from a timeline instant on (ADR 016's rainy afternoon).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WeatherState {
+    /// 14 °C, light wind, 10 % rain probability.
+    Clear,
+    /// Rain now and for the next hours at 85 %.
+    Rainy,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Repeat {
@@ -85,6 +96,11 @@ pub struct Entry {
     pub provider: Option<ProviderState>,
     #[serde(default)]
     pub repeat: Option<Repeat>,
+    #[serde(default)]
+    pub weather: Option<WeatherState>,
+    /// An owner job created at this instant; its `at` may be `D<n> HH:MM`.
+    #[serde(default)]
+    pub job: Option<JobSpec>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,6 +125,9 @@ struct File {
 pub enum Action {
     Inject(Event),
     Provider(ProviderState),
+    Weather(WeatherState),
+    /// `Core::create_job` by the owner.
+    Job(JobSpec),
 }
 
 /// A parsed and validated week scenario.
@@ -255,10 +274,12 @@ impl WeekScenario {
             let kinds = usize::from(entry.event.is_some())
                 + usize::from(entry.owner_message.is_some())
                 + usize::from(entry.provider.is_some())
-                + usize::from(entry.repeat.is_some());
+                + usize::from(entry.repeat.is_some())
+                + usize::from(entry.weather.is_some())
+                + usize::from(entry.job.is_some());
             ensure!(
                 kinds == 1,
-                "timeline entry {}: needs exactly one of event, owner_message, provider, repeat",
+                "timeline entry {}: needs exactly one of event, owner_message, provider, repeat, weather, job",
                 i + 1
             );
             let t = at(i, &entry.at)?;
@@ -283,6 +304,20 @@ impl WeekScenario {
                 ));
             } else if let Some(state) = entry.provider {
                 actions.push((t, Action::Provider(state)));
+            } else if let Some(state) = entry.weather {
+                actions.push((t, Action::Weather(state)));
+            } else if let Some(spec) = &entry.job {
+                let mut spec = spec.clone();
+                if let Some(when) = spec.at.as_deref().filter(|a| a.starts_with('D')) {
+                    let when = at(i, when)?;
+                    spec.at = Some(
+                        when.with_timezone(&config.timezone)
+                            .format("%Y-%m-%dT%H:%M")
+                            .to_string(),
+                    );
+                }
+                spec.schedule(config.timezone).map_err(invalid)?;
+                actions.push((t, Action::Job(spec)));
             } else if let Some(r) = &entry.repeat {
                 ensure!(
                     (1..=1440).contains(&r.every_minutes),
@@ -366,8 +401,11 @@ pub struct Delivery {
     pub explain: Value,
 }
 impl Delivery {
+    /// Owner traffic: owner messages and firings of owner jobs (their
+    /// fingerprint is not autonomous); both bypass the budget and novelty.
     pub fn owner(&self) -> bool {
         self.event_type == policy::OWNER_MESSAGE
+            || self.explain["fingerprints"][0]["autonomous"] == false
     }
 }
 
@@ -482,7 +520,7 @@ fn missing_chain(d: &Delivery) -> Vec<&'static str> {
     }
     if matches!(
         d.behaviour.as_deref(),
-        Some("daily_summary" | "pattern_notice")
+        Some("daily_summary" | "pattern_notice" | "job_fire" | "proactive_alert")
     ) && !audit_has("behaviour_trigger")
     {
         missing.push("behaviour_trigger");
@@ -634,11 +672,35 @@ pub struct Simulation {
     pub report: Value,
 }
 
-/// A canned reading for `now`'s local day, so summaries and replies carry weather.
-fn canned_weather(config: &RuntimeConfig, now: DateTime<Utc>) -> WeatherReading {
+/// A canned reading for `now`'s local day, so summaries and replies carry
+/// weather, with six hourly steps from the current hour on.
+fn canned_weather(
+    config: &RuntimeConfig,
+    now: DateTime<Utc>,
+    state: WeatherState,
+) -> WeatherReading {
     let local = now.with_timezone(&config.timezone);
     let date = local.date_naive();
     let at = |h, m| date.and_time(NaiveTime::from_hms_opt(h, m, 0).unwrap_or_default());
+    let rainy = state == WeatherState::Rainy;
+    let hour = local.naive_local().date().and_time(
+        NaiveTime::from_hms_opt(chrono::Timelike::hour(&local), 0, 0).unwrap_or_default(),
+    );
+    let hourly = (0..6)
+        .map(|k| HourlyForecast {
+            time: hour + TimeDelta::hours(k),
+            temperature_c: Some(14.0),
+            weather_code: Some(if rainy { 63 } else { 1 }),
+            precipitation_probability: Some(if rainy { 85 } else { 10 }),
+            wind_speed_kmh: Some(12.0),
+            wind_gusts_kmh: Some(25.0),
+        })
+        .collect();
+    let (code, description, probability) = if rainy {
+        (63, "yağmurlu", 85)
+    } else {
+        (1, "az bulutlu", 10)
+    };
     WeatherReading {
         fetched_at: now,
         valid_for: date,
@@ -646,15 +708,18 @@ fn canned_weather(config: &RuntimeConfig, now: DateTime<Utc>) -> WeatherReading 
         timezone: config.timezone.name().into(),
         temperature_c: 14.0,
         apparent_temperature_c: 13.0,
-        weather_code: 1,
-        description: "az bulutlu".into(),
-        precipitation_probability: Some(10),
-        precipitation_probability_max: Some(20),
+        weather_code: code,
+        description: description.into(),
+        precipitation_probability: Some(probability),
+        precipitation_probability_max: Some(probability.max(20)),
         temperature_min_c: 9.0,
         temperature_max_c: 17.0,
         sunrise: at(7, 0),
         sunset: at(17, 0),
         stale: false,
+        wind_speed_kmh: Some(12.0),
+        wind_gusts_kmh: Some(25.0),
+        hourly,
     }
 }
 
@@ -682,6 +747,8 @@ pub fn run_week(scenario: &WeekScenario, workdir: &Path) -> Result<Simulation> {
     let (up, down) = (Fake::new(), Fake::failing(ErrorKind::Unavailable));
     let mut provider_up = true;
     let mut weather_at: Option<DateTime<Utc>> = None;
+    let mut weather_state = WeatherState::Clear;
+    let mut jobs_created = 0usize;
     let mut actions = scenario.actions.iter().peekable();
     let mut injected = 0usize;
     let mut t = scenario.start;
@@ -698,11 +765,19 @@ pub fn run_week(scenario: &WeekScenario, workdir: &Path) -> Result<Simulation> {
                     injected += 1;
                 }
                 Action::Provider(state) => provider_up = *state == ProviderState::Up,
+                Action::Weather(state) => {
+                    weather_state = *state;
+                    weather_at = None;
+                }
+                Action::Job(spec) => {
+                    core.create_job(spec, CreatedBy::Owner)?;
+                    jobs_created += 1;
+                }
             }
         }
         clock.set(t);
         if weather_at.is_none_or(|w| t - w >= TimeDelta::hours(1)) {
-            weather.store(&canned_weather(&config, t));
+            weather.store(&canned_weather(&config, t, weather_state));
             weather_at = Some(t);
         }
         core.schedule(&registry)?;
@@ -738,7 +813,13 @@ pub fn run_week(scenario: &WeekScenario, workdir: &Path) -> Result<Simulation> {
         "delivered_after_deferral".into(),
         count(&|d| d.deferred_until.is_some()) as u64,
     );
-    for b in ["owner_reply", "daily_summary", "pattern_notice"] {
+    for b in [
+        "owner_reply",
+        "daily_summary",
+        "pattern_notice",
+        "job_fire",
+        "proactive_alert",
+    ] {
         exercised.insert(
             format!("delivered_{b}"),
             count(&|d| d.behaviour.as_deref() == Some(b)) as u64,
@@ -761,6 +842,7 @@ pub fn run_week(scenario: &WeekScenario, workdir: &Path) -> Result<Simulation> {
         "step_minutes": scenario.step.num_minutes(),
         "config": config.describe(),
         "injected": injected,
+        "jobs_created": jobs_created,
         "delivered": history.deliveries.len(),
         "per_day": days,
         "exercised": exercised,

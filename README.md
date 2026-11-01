@@ -93,6 +93,17 @@ docker compose exec -T neith machinectl recordings delete <recording-id>   # rem
 docker compose exec -T neith machinectl recordings delete --all
 ```
 
+## Jobs, reminders and proactive alerts
+
+Reminders (`at`, optional `lead` durations such as `P1D` or `PT1H` that fire their own reminder before) and recurring jobs (`cron`, five fields in the local time zone) fire at their time as an internal `job.fire` event: policy decides as for anything else (owner jobs do not count against the daily budget, quiet hours move a normal reminder to the morning, `urgent` passes), then the model words it. A job missed while Neith was down fires once, late, if it is at most 12 hours old; older ones are skipped. Every hour outside quiet hours a proactive check looks for rain or a storm in the next 3 hours, strong wind, heat, frost, and one-shot jobs due tomorrow without a lead; a trigger alerts once and then cools down for 6 hours (`[behaviours] proactive`, `proactive_minutes`, `alert_cooldown_hours`). No trigger, no model call. Details: [ADR 016](docs/decisions/016-jobs-reminders-proactive-heartbeat.md).
+
+```sh
+docker compose exec -T neith machinectl jobs add '{"title":"Çöpleri çıkar","cron":"0 20 * * fri"}'
+docker compose exec -T neith machinectl jobs add '{"title":"Diş hekimi","at":"2026-11-05T09:30","lead":["P1D","PT1H"],"channel_hint":"call"}'
+docker compose exec -T neith machinectl jobs list [all|done|cancelled|missed]   # titles, never notes
+docker compose exec -T neith machinectl jobs cancel <job-id>
+```
+
 Calls use the atmosphere profile `[telephony] atmosphere` (`none`, `line`, `old-line`, `ominous`; default `line`) unless a speech driver sets its own `atmosphere`; `engine` picks the text-to-speech engine the telephony service tries first.
 
 ## Runtime policy (M2)
@@ -213,6 +224,7 @@ docker compose exec -T neith machinectl replay ce011e12-3fe1-46a2-9684-2fbc72684
 - `drivers/text-preview/`: stable text preview (32 columns by default), not a real printer encoding.
 - `drivers/speech/` and `transports/telephony/`: call payloads, the telephony service client and its inbox (M4, [ADR 010](docs/decisions/010-call-channel.md), [ADR 014](docs/decisions/014-inbound-phone-disposition-dice.md)).
 - `core/src/inbound.rs`, `core/src/stt.rs`: phone recordings, the speech-to-text connector, disposition and dice (ADR 014).
+- `core/src/jobs.rs`, `core/src/proactive.rs`: jobs and reminders (cron, leads, missed/late), the proactive heartbeat check (ADR 016).
 - `transports/file/`: simulator; atomic file artifacts and acknowledgement sidecars.
 - `config/instruments.example.toml`: instrument configuration; copy to `config/instruments.toml`. Without it, the simulator is the only instrument. `machinectl instruments` shows the active set ([ADR 003](docs/decisions/003-instrument-model.md)).
 - `patterns/manual-observation/`: one meaningful, manually triggered example.

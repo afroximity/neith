@@ -123,6 +123,26 @@ impl Default for DispositionSettings {
     }
 }
 
+/// `[behaviours] proactive*` (ADR 016): the proactive heartbeat check.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProactiveSettings {
+    /// Whether the check runs at all.
+    pub enabled: bool,
+    /// Minutes between checks outside quiet hours, `5..=1440`.
+    pub minutes: u32,
+    /// Hours a trigger stays quiet after it raised an alert, `1..=168`.
+    pub alert_cooldown_hours: u32,
+}
+impl Default for ProactiveSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            minutes: 60,
+            alert_cooldown_hours: 6,
+        }
+    }
+}
+
 /// `[retention]` (M2-05): ages in days after which the daily retention pass
 /// redacts or deletes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -170,6 +190,8 @@ pub struct RuntimeConfig {
     pub telephony: TelephonySettings,
     pub stt: SttSettings,
     pub disposition: DispositionSettings,
+    /// The proactive heartbeat check (ADR 016).
+    pub proactive: ProactiveSettings,
 }
 
 impl Default for RuntimeConfig {
@@ -189,6 +211,7 @@ impl Default for RuntimeConfig {
             telephony: TelephonySettings::default(),
             stt: SttSettings::default(),
             disposition: DispositionSettings::default(),
+            proactive: ProactiveSettings::default(),
         }
     }
 }
@@ -271,6 +294,9 @@ struct Behaviours {
     daily_summary: Option<bool>,
     daily_summary_at: Option<String>,
     pattern_notice: Option<bool>,
+    proactive: Option<bool>,
+    proactive_minutes: Option<u32>,
+    alert_cooldown_hours: Option<u32>,
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -342,6 +368,10 @@ impl RuntimeConfig {
             telephony: TelephonySettings::default(),
             stt: SttSettings::default(),
             disposition: DispositionSettings::default(),
+            proactive: ProactiveSettings {
+                enabled: false,
+                ..ProactiveSettings::default()
+            },
         }
     }
     pub fn from_toml(text: &str) -> Result<Self> {
@@ -520,6 +550,23 @@ impl RuntimeConfig {
         if let Some(on) = file.behaviours.pattern_notice {
             c.pattern_notice = on;
         }
+        if let Some(on) = file.behaviours.proactive {
+            c.proactive.enabled = on;
+        }
+        if let Some(m) = file.behaviours.proactive_minutes {
+            ensure!(
+                (5..=1440).contains(&m),
+                "proactive_minutes must be 5..=1440"
+            );
+            c.proactive.minutes = m;
+        }
+        if let Some(h) = file.behaviours.alert_cooldown_hours {
+            ensure!(
+                (1..=168).contains(&h),
+                "alert_cooldown_hours must be 1..=168"
+            );
+            c.proactive.alert_cooldown_hours = h;
+        }
         Ok(c)
     }
     /// Applies `NEITH_PROVIDER` (when set and non-empty) over `[provider] connector`.
@@ -640,6 +687,9 @@ impl RuntimeConfig {
             "provider": self.provider.connector,
             "daily_summary_at": self.daily_summary_at.map(|t| t.format("%H:%M").to_string()),
             "pattern_notice": self.pattern_notice,
+            "proactive": self.proactive.enabled.then(|| serde_json::json!({
+                "minutes": self.proactive.minutes,
+                "alert_cooldown_hours": self.proactive.alert_cooldown_hours})),
             "retention": self.retention.map(|r| serde_json::json!({
                 "owner_text_days": r.owner_text_days, "episodes_days": r.episodes_days,
                 "events_days": r.events_days, "recordings_days": r.recordings_days})),
@@ -688,6 +738,20 @@ mod tests {
         assert_eq!(c.retention.unwrap().owner_text_days, 7);
         assert_eq!(c.retention.unwrap().episodes_days, 180);
         assert_eq!((c.daily_summary_at, c.pattern_notice), (None, false));
+        assert_eq!(c.proactive, ProactiveSettings::default());
+        let c = RuntimeConfig::from_toml(
+            "[behaviours]\nproactive = false\nproactive_minutes = 30\nalert_cooldown_hours = 12\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.proactive,
+            ProactiveSettings {
+                enabled: false,
+                minutes: 30,
+                alert_cooldown_hours: 12
+            }
+        );
+        assert!(!RuntimeConfig::unrestricted().proactive.enabled);
         let mut c = RuntimeConfig::default();
         c.override_connector(Some("")).unwrap();
         assert_eq!(c.provider.connector, "disabled");
@@ -753,6 +817,8 @@ mod tests {
             "[disposition]\nwhen_relevant_days = [0, 4]",
             "[disposition]\nmax_chars = 5",
             "[disposition]\nmood = \"dark\"",
+            "[behaviours]\nproactive_minutes = 1",
+            "[behaviours]\nalert_cooldown_hours = 0",
         ] {
             assert!(RuntimeConfig::from_toml(bad).is_err(), "{bad}");
         }

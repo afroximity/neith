@@ -27,15 +27,44 @@ pub const DEFERRED: &str = "deferred_quiet_hours";
 pub const BEHAVIOUR_SOURCE: &str = "neith.behaviour";
 pub const DAILY_SUMMARY: &str = "behaviour.daily_summary";
 pub const PATTERN_NOTICE: &str = "behaviour.pattern_notice";
+/// A candidate alert of the proactive heartbeat check (ADR 016), source
+/// `BEHAVIOUR_SOURCE`; autonomous and budgeted.
+pub const PROACTIVE_ALERT: &str = "proactive.alert";
+/// A job firing (interface 2, ADR 016). Only from `JOBS_SOURCE`; its payload
+/// holds the facts, with `created_by` and the resolved `channel`.
+pub const JOB_FIRE: &str = "job.fire";
+pub const JOBS_SOURCE: &str = "neith.jobs";
 
-/// Whether the owner asked for `event` (it bypasses novelty and the budget).
+/// A field of a `job.fire` payload (facts JSON written by the core).
+fn job_fact(event: &Event, key: &str) -> Option<String> {
+    if event.event_type != JOB_FIRE || event.source != JOBS_SOURCE {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(&event.payload.message)
+        .ok()?
+        .get(key)?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Whether the owner asked for `event` (it bypasses novelty and the budget):
+/// owner messages and calls, and firings of jobs the owner created.
 pub fn is_owner(event: &Event) -> bool {
     matches!(event.event_type.as_str(), OWNER_MESSAGE | OWNER_CALL)
+        || job_fact(event, "created_by").as_deref() == Some("owner")
 }
-/// Whether `event` was created by one of the core's behaviours.
+/// Whether `event` was created by one of the core's behaviours or jobs.
 pub fn is_behaviour(event: &Event) -> bool {
-    event.source == BEHAVIOUR_SOURCE
-        && matches!(event.event_type.as_str(), DAILY_SUMMARY | PATTERN_NOTICE)
+    (event.source == BEHAVIOUR_SOURCE
+        && matches!(
+            event.event_type.as_str(),
+            DAILY_SUMMARY | PATTERN_NOTICE | PROACTIVE_ALERT
+        ))
+        || (event.source == JOBS_SOURCE && event.event_type == JOB_FIRE)
+}
+/// Whether a `job.fire` event speaks on the call channel.
+fn job_call(event: &Event) -> bool {
+    job_fact(event, "channel").as_deref() == Some("call")
 }
 /// The behaviour that words `event` before delivery (`None`: the message is
 /// printed as given, the M0/M1 path).
@@ -44,10 +73,13 @@ pub fn behaviour_of(event: &Event) -> Option<&'static str> {
         Some("owner_reply")
     } else if !is_behaviour(event) {
         None
-    } else if event.event_type == DAILY_SUMMARY {
-        Some("daily_summary")
     } else {
-        Some("pattern_notice")
+        Some(match event.event_type.as_str() {
+            DAILY_SUMMARY => "daily_summary",
+            PROACTIVE_ALERT => "proactive_alert",
+            JOB_FIRE => "job_fire",
+            _ => "pattern_notice",
+        })
     }
 }
 
@@ -217,7 +249,7 @@ pub fn evaluate(
         };
         return Ok(d);
     }
-    let class = if call {
+    let class = if call || (job_call(event) && event.privacy == Privacy::Public) {
         ChannelClass::Call
     } else {
         channel_for(event.privacy)

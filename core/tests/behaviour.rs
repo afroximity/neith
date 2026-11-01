@@ -664,7 +664,6 @@ fn schema_four_database_migrates_to_five() {
             .unwrap(),
         SCHEMA_VERSION
     );
-    assert_eq!(SCHEMA_VERSION, 6);
     for table in [
         "provider_calls",
         "weather_cache",

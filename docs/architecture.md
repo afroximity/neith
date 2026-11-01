@@ -85,7 +85,7 @@ Runtime policy comes from `config/neith.toml` (`NEITH_CONFIG`; missing = default
 
 Each `run` loop iteration calls, in order:
 
-1. `Core::schedule` (one write transaction, only when something is due): a due `heartbeat.tick`; the daily retention pass (first call of a local day); re-evaluation of deferred rows whose `quiet_end` has come (`policy_reevaluated`); the daily summary when due (`behaviour_trigger` → intake).
+1. `Core::schedule` (one write transaction, only when something is due): a due `heartbeat.tick`; the daily retention pass (first call of a local day); re-evaluation of deferred rows whose `quiet_end` has come (`policy_reevaluated`); the daily summary when due (`behaviour_trigger` → intake); due jobs and the proactive check (ADR 016).
 2. `Core::compose(registry, provider)`: the oldest routed row that needs wording (`events.behaviour` set, `request` NULL: owner replies, summaries, pattern notices). The provider call runs with **no transaction open**; a following transaction stores the `provider_calls` trace, the `DeliveryRequest` (provider text or deterministic fallback) and a `composed` audit row.
 3. `Core::tick`: claim (transaction A: pause, gate, physical budget, render, `dispatching`) → transport with no transaction → complete (transaction B).
 
@@ -110,6 +110,19 @@ claim/complete as for any job (gate, budget, pause, crash safety; reply calls ne
 ```
 
 The `run` loop order becomes schedule → compose → dispose → print tick; the call lane and the inbound worker run on their own threads and connections, and `run` exits non-zero if either stops. Schema 6 adds the `recordings` table (private `transcript` and `reason`). Speech-to-text, like the model, is a connector (`disabled`, `fake`, `service`); the service picks a local model or a cloud endpoint.
+
+### Jobs and the proactive check (capabilities batch 1, ADR 016)
+
+```text
+machinectl jobs add / model tool (K) ──Core::create_job──> jobs row (active, next_run)
+Core::schedule (same transaction): due jobs ──fold firings ≤ now, drop > 12 h──> job.fire event (source neith.jobs,
+   thread_id = job) ──record_event──> policy (owner jobs bypass novelty/budget; quiet → defer) ──> compose (job_fire)
+   job → done | missed | active(next_run)                         audit: job_created, behaviour_trigger, job_missed, job_cancelled
+Core::schedule, every proactive_minutes outside quiet hours: weather_cache (current + hourly) + jobs due tomorrow
+   ──deterministic triggers, cooldowns──> at most one proactive.alert event (autonomous) ──> compose (proactive_alert)
+```
+
+Schema 7 adds the `jobs` table. `explain` of a `job.fire` event includes the job's metadata (`job`), never its title or note. The weather source also caches wind and six hourly steps. Week simulations accept `weather` and `job` timeline entries.
 
 ### Preview, demo and scenarios (M1-09)
 

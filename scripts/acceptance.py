@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated M0/M1-05/M1-06/M2-01/M2-02/M2-03..08/M4/phone batch 2 acceptance, repeated twice. Keeps evidence under var/acceptance-* ."""
+"""Isolated M0/M1-05/M1-06/M2-01/M2-02/M2-03..08/M4/phone batch 2/jobs acceptance, repeated twice. Keeps evidence under var/acceptance-* ."""
 import json
 import os
 from pathlib import Path
@@ -289,7 +289,7 @@ def scenario(number):
         db.close()
         dc('up', '-d', '--wait', capture_output=True)
         started = dc('logs', '--no-color', capture_output=True).stdout
-        assert '"schema_version":6' in started and '"provider":"fake"' in started and '"runtime_config":"file"' in started and '"dead_letter":1' in started
+        assert '"schema_version":7' in started and '"provider":"fake"' in started and '"runtime_config":"file"' in started and '"dead_letter":1' in started
         row = wait_state(in_doubt['event_id'], 'dead_letter')
         assert row['attempts'] == 2 and row['last_error'] == 'in_doubt'
         time.sleep(1)
@@ -353,7 +353,7 @@ def scenario(number):
             assert db.execute('select count(*) from memory').fetchone()[0] == 6
             assert db.execute("select count(*) from audit where action not in ('heartbeat', 'retention')").fetchone()[0] == 10
             assert db.execute("select count(*) from audit where action = 'retention'").fetchone()[0] >= 1
-            assert db.execute('pragma user_version').fetchone()[0] == 6
+            assert db.execute('pragma user_version').fetchone()[0] == 7
         db.close()
         assert len(list(output.glob('*/print.txt'))) == 6
         assert 'PRIVATE_SENTINEL' not in dc('logs', '--no-color', capture_output=True).stdout
@@ -550,7 +550,53 @@ def scenario(number):
             assert 'PHONE_SENTINEL' in db.execute("select transcript from recordings where id='acc-rec-0'").fetchone()[0]
         db.close()
         assert 'PHONE_SENTINEL' not in json.dumps(evidence) + logs + ''.join(slips)
-        print(f'Acceptance pass {number}: PASS (kill/recreate, queue, memory, pause, print, suppression, failure, retry, dedupe, dead letter, replay, delivery gate, audit, schema 6, owner reply via fake provider, provider usage, episodes, quiet hours, urgent, novelty, communication budget, deferral, explain, simulated week: 4 exit criteria, call probe, quiet-hours call, answered call, unanswered call -> retry -> voicemail event, phone inbox -> STT -> disposition -> reply slip, key 0 remembers, recordings delete)')
+        # Capabilities batch 1, R (ADR 016): an owner reminder added with
+        # `machinectl jobs add` fires seconds later as a `job.fire` event, is
+        # worded by the fake connector and printed once; a recurring job is
+        # cancelled before it fires. `jobs` output (titles) is kept out of the
+        # evidence; logs, status, audit and explain never carry titles or notes.
+        def jobs_cli(*args):
+            result = dc('exec', '-T', 'neith', 'machinectl', 'jobs', *args, capture_output=True)
+            return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        before = set(output.iterdir())
+        due = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(time.time() + 5))
+        added = jobs_cli('add', json.dumps({'title': 'JOB_SENTINEL çöpü çıkar', 'at': due,
+                                            'note': 'JOB_NOTE_SENTINEL', 'channel_hint': 'print'}))[0]
+        assert added['action'] == 'job_add' and added['kind'] == 'reminder'
+        later = jobs_cli('add', json.dumps({'title': 'JOB_SENTINEL sabah', 'cron': '0 9 * * *', 'lead': ['PT1H']}))[0]
+        assert later['kind'] == 'recurring'
+        listed = {j['job_id']: j for j in jobs_cli('list')}
+        assert set(listed) == {added['job_id'], later['job_id']}
+        assert listed[added['job_id']]['has_note'] is True and 'JOB_NOTE_SENTINEL' not in json.dumps(listed)
+        assert jobs_cli('cancel', later['job_id'])[0]['cancelled'] is True
+        deadline = time.monotonic() + 40
+        while True:
+            fired = {j['job_id']: j for j in jobs_cli('list', 'all')}[added['job_id']]
+            if fired['state'] == 'done' and fired['event_id']:
+                break
+            assert time.monotonic() < deadline, fired['state']
+            time.sleep(.5)
+        assert fired['fired'] == 1
+        row = wait_state(fired['event_id'], 'delivered')
+        assert row['behaviour'] == 'job_fire' and row['attempts'] == 1
+        assert [j['state'] for j in jobs_cli('list', 'cancelled')] == ['cancelled']
+        chain = ctl('explain', fired['event_id'])
+        assert chain['event']['event_type'] == 'job.fire' and chain['event']['thread_id'] == added['job_id']
+        assert chain['event']['privacy'] == 'private' and chain['instrument'] == 'simulated-printer-1'
+        assert chain['job']['state'] == 'done' and chain['provider_calls'][0]['behaviour'] == 'job_fire'
+        assert chain['policy'][0]['checks'][3]['detail'] == 'owner_bypass'
+        assert {'behaviour_trigger', 'composed'} <= {a['action'] for a in chain['audit']}
+        new = set(output.iterdir()) - before
+        assert len(new) == 1
+        slip = (next(iter(new)) / 'print.txt').read_text().replace('\n', '')
+        assert 'job_fire:' in slip and 'JOB_SENTINEL' in slip, slip
+        audit = ctl_lines('audit', '200')
+        assert {'job_created', 'job_cancelled'} <= {a['action'] for a in audit}
+        logs = dc('logs', '--no-color', capture_output=True).stdout
+        assert '"action":"job"' in logs and '"outcome":"fired"' in logs
+        assert 'JOB_SENTINEL' not in json.dumps(evidence) + logs + json.dumps(ctl('status'))
+        assert 'JOB_NOTE_SENTINEL' not in json.dumps(evidence) + logs
+        print(f'Acceptance pass {number}: PASS (kill/recreate, queue, memory, pause, print, suppression, failure, retry, dedupe, dead letter, replay, delivery gate, audit, schema 7, owner reply via fake provider, provider usage, episodes, quiet hours, urgent, novelty, communication budget, deferral, explain, simulated week: 4 exit criteria, call probe, quiet-hours call, answered call, unanswered call -> retry -> voicemail event, phone inbox -> STT -> disposition -> reply slip, key 0 remembers, recordings delete, schema 7 jobs: add -> job.fire -> slip, cancel, list)')
     finally:
         output.chmod(0o700)
         if telephony:
