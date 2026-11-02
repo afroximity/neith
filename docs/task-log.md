@@ -152,3 +152,7 @@ Owner asked for a large batch with subagents. Specs written first (`docs/tasks/m
 ## 2026-11-02 — say.sh wraps machinectl call
 
 - Owner ran the retired spike's `say.sh`; the spike PBX started but could not reach the HT802 (registered to `deploy/telephony`), the call file expired. Spike container stopped again. `deploy/pbx-spike/say.sh "<text>" [--urgent]` now runs `machinectl call phone-1` in the `neith` container (policy, quiet hours, budgets, audit apply). Network doc §9.1 and progress note updated.
+
+## 2026-11-02 — Owner calls bypass the physical budget
+
+- Owner's `say.sh` calls waited as `budget_hour` (phone-1 3/hour used by Neith's own morning calls). `claim` now separates the gate from the budget; `owner.call` jobs are never held by the budget but still count. `status` gives them no budget wait. Test `call_instruments_start_disabled_and_have_a_call_budget` updated (4 owner calls deliver, a 5th has no wait, the gate still holds). ADR 010 note, architecture budget paragraph. `make check` passes; acceptance two passes (`var/acceptance-66b9d8ef0dc1`, `var/acceptance-a4988ae8180e`). Live core rebuilt with `make up`.

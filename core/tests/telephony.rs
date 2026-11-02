@@ -366,16 +366,20 @@ fn call_instruments_start_disabled_and_have_a_call_budget() {
         ids.push(env.call(TEXT, false));
     }
     while env.core.tick(&env.registry).unwrap() {}
+    // Owner calls are explicit requests: the budget never holds them, but they
+    // count, so the instrument is over budget for everything else.
     let states: Vec<Value> = ids.iter().map(|id| env.row(id)["state"].clone()).collect();
-    assert_eq!(states, ["delivered", "delivered", "delivered", "pending"]);
-    assert_eq!(env.row(&ids[3])["waiting"], "budget_hour");
-    // `delivery disable` is the phone-only emergency stop.
+    assert_eq!(states, ["delivered"; 4]);
+    assert_eq!(env.lab()["budget"]["used_hour"], 4);
+    assert!(env.lab()["budget"]["next_slot_at"].is_i64());
+    let fifth = env.call(TEXT, false);
+    assert_eq!(env.row(&fifth)["waiting"], Value::Null);
+    // `delivery disable` is the phone-only emergency stop, owner calls included.
     env.core
         .set_delivery(&env.registry, "lab-1", false)
         .unwrap();
-    env.clock.advance(TimeDelta::hours(1));
     assert!(!env.core.tick(&env.registry).unwrap());
-    assert_eq!(env.row(&ids[3])["waiting"], "delivery_disabled");
+    assert_eq!(env.row(&fifth)["waiting"], "delivery_disabled");
 }
 
 #[test]

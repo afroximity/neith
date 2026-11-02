@@ -43,3 +43,7 @@ Core already had a channel-neutral request, instruments as driver + transport (A
 - A call's text lives in the event row and the rendered payload only; logs, status, explain, audit and the receipt never contain it. The daemon must not log it either (ADR 009).
 - A busy Unix-socket backlog could block `connect`; the daemon accepts promptly, so this is accepted for M4.
 - The dashboard still prints only; a `Telefon` choice can map to `owner.call` later.
+
+## Note 2026-11-02: owner calls bypass the physical budget
+
+The owner found their own `machinectl call` held as `budget_hour` after three Neith-initiated calls that morning. The physical budget exists to limit Neith's own output, not explicit owner requests. `claim` now separates the gate (holds everything) from the budget (holds everything except `owner.call`); `status` reports no budget wait for owner calls. Owner-call attempts still count toward the window, so Neith's own calls wait longer after them. Pause, the delivery gate and the quiet-hours intake rule (`--urgent` only) still apply. `deploy/pbx-spike/say.sh` wraps `machinectl call phone-1`.

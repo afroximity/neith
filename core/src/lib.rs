@@ -634,7 +634,10 @@ impl Core {
             ))?
             .query_map([now.timestamp()], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
+        // `held`: the gate stops everything; `budget_held`: the budget stops all but
+        // owner calls, which the owner asked for explicitly (they still count).
         let mut held = HashSet::new();
+        let mut budget_held = HashSet::new();
         let mut waits = HashMap::new();
         for instrument in waiting_for
             .iter()
@@ -644,7 +647,7 @@ impl Core {
             if !delivery_setting(&tx, instrument)?.0 {
                 held.insert(instrument.id.clone());
             } else if let Some((window, slot)) = budget(&tx, instrument, now)?.blocked {
-                held.insert(instrument.id.clone());
+                budget_held.insert(instrument.id.clone());
                 if self.budget_waits.get(&instrument.id) != Some(&window) {
                     println!(
                         "{}",
@@ -661,7 +664,7 @@ impl Core {
         let row: Option<(String, String, String, u32)> = {
             let mut stmt = tx.prepare(&format!(
                 "SELECT event_id,request,instrument,(SELECT count(*) FROM attempts a WHERE a.event_id=e.event_id),behaviour,\
-                 json_extract(body,'$.urgency') FROM events e WHERE {DUE} ORDER BY rowid"
+                 json_extract(body,'$.urgency'),json_extract(body,'$.event_type') FROM events e WHERE {DUE} ORDER BY rowid"
             ))?;
             let mut rows = stmt.query([now.timestamp()])?;
             let mut found = None;
@@ -677,7 +680,13 @@ impl Core {
                 };
                 let quiet_call =
                     quiet && waits && registry.get(&instrument).is_some_and(Instrument::is_call);
-                if !quiet_call && !held.contains(&instrument) && lane.admits(registry, &instrument)
+                let owner_call =
+                    r.get::<_, Option<String>>(6)?.as_deref() == Some(policy::OWNER_CALL);
+                let over_budget = budget_held.contains(&instrument) && !owner_call;
+                if !quiet_call
+                    && !held.contains(&instrument)
+                    && !over_budget
+                    && lane.admits(registry, &instrument)
                 {
                     found = Some((r.get(0)?, r.get(1)?, instrument, r.get(3)?));
                     break;
@@ -1326,7 +1335,8 @@ impl Core {
                        instrument: Option<&str>,
                        next: Option<i64>,
                        composing: bool,
-                       attempts: i64| {
+                       attempts: i64,
+                       owner_call: bool| {
             if state != "pending" {
                 return None;
             }
@@ -1346,6 +1356,8 @@ impl Core {
             if gate == Some("delivery_disabled") {
                 return gate;
             }
+            // Owner calls are never held by the budget (they still count).
+            let gate = gate.filter(|_| !owner_call);
             if next.is_some_and(|t| t > now.timestamp()) {
                 return Some(if decision == inbound::SCHEDULED && attempts == 0 {
                     "scheduled"
@@ -1355,7 +1367,7 @@ impl Core {
             }
             gate
         };
-        let mut stmt = self.conn.prepare("SELECT event_id,state,decision,instrument,(SELECT count(*) FROM attempts a WHERE a.event_id=e.event_id),(SELECT json_extract(body,'$.error_code') FROM attempts a WHERE a.event_id=e.event_id ORDER BY id DESC LIMIT 1),next_attempt_at,dispatch_started,behaviour,request IS NULL AND instrument IS NOT NULL,json_extract(receipt,'$.result') FROM events e WHERE json_extract(body,'$.event_type') IS NOT 'heartbeat.tick' ORDER BY rowid")?;
+        let mut stmt = self.conn.prepare("SELECT event_id,state,decision,instrument,(SELECT count(*) FROM attempts a WHERE a.event_id=e.event_id),(SELECT json_extract(body,'$.error_code') FROM attempts a WHERE a.event_id=e.event_id ORDER BY id DESC LIMIT 1),next_attempt_at,dispatch_started,behaviour,request IS NULL AND instrument IS NOT NULL,json_extract(receipt,'$.result'),json_extract(body,'$.event_type') FROM events e WHERE json_extract(body,'$.event_type') IS NOT 'heartbeat.tick' ORDER BY rowid")?;
         let rows = stmt.query_map([], |r| {
             let state = r.get::<_, String>(1)?;
             let instrument = r.get::<_, Option<String>>(3)?;
@@ -1364,7 +1376,8 @@ impl Core {
             let behaviour = r.get::<_, Option<String>>(8)?;
             let composing = r.get::<_, bool>(9)?;
             let attempts = r.get::<_, i64>(4)?;
-            let waiting = waiting(&state, &decision, instrument.as_deref(), next, composing, attempts);
+            let owner_call = r.get::<_, Option<String>>(11)?.as_deref() == Some(policy::OWNER_CALL);
+            let waiting = waiting(&state, &decision, instrument.as_deref(), next, composing, attempts, owner_call);
             Ok(json!({"event_id":r.get::<_,String>(0)?,"state":state,"decision":decision,"instrument":instrument,"attempts":r.get::<_,i64>(4)?,"last_error":r.get::<_,Option<String>>(5)?,"next_attempt_at":next,"dispatch_started":r.get::<_,Option<String>>(7)?,"behaviour":behaviour,"waiting":waiting,"ack":r.get::<_,Option<String>>(10)?}))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         let memory: i64 = self
