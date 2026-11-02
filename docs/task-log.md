@@ -148,3 +148,7 @@ Owner asked for a large batch with subagents. Specs written first (`docs/tasks/m
 ## 2026-11-02 — Restart policy for core and dashboard
 
 - After a host reboot the side services (telephony, media, search, stt, provider gateway, DHCP) came back but `neith` and `dashboard` stayed `Exited (137)`: they had no restart policy. Added `restart: unless-stopped` to both in `compose.yaml` (owner-requested; interim until the home-server move). `make up` brought both up healthy; `machinectl status` returns normally. No code changed.
+
+## 2026-11-02 — say.sh wraps machinectl call
+
+- Owner ran the retired spike's `say.sh`; the spike PBX started but could not reach the HT802 (registered to `deploy/telephony`), the call file expired. Spike container stopped again. `deploy/pbx-spike/say.sh "<text>" [--urgent]` now runs `machinectl call phone-1` in the `neith` container (policy, quiet hours, budgets, audit apply). Network doc §9.1 and progress note updated.

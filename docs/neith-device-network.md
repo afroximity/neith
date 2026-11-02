@@ -151,7 +151,7 @@ deploy/pbx-spike/call.sh
 docker compose --env-file .env -f deploy/pbx-spike/compose.yaml down
 ```
 
-`deploy/pbx-spike/say.sh "<Turkish text>"` renders a new file with espeak-ng inside the container and rings the phone with it (dialplan extension `say`, file name passed through the call file's `Set: NEITH_FILE=`). Verified by the owner on 2026-10-31: audio clear, and the Harel display showed **NEITH**, so the default caller-ID scheme (`P853=0`) works with this phone. Observed timings: ring to answer a few seconds; the HT802 re-registers within about 15 s after a PBX restart with `P32=1`.
+`deploy/pbx-spike/say.sh "<Turkish text>"` renders a new file with espeak-ng inside the container and rings the phone with it (dialplan extension `say`, file name passed through the call file's `Set: NEITH_FILE=`). Verified by the owner on 2026-10-31: audio clear, and the Harel display showed **NEITH**, so the default caller-ID scheme (`P853=0`) works with this phone. Observed timings: ring to answer a few seconds; the HT802 re-registers within about 15 s after a PBX restart with `P32=1`. **Since M4 the spike is retired** (the HT802 registers to `deploy/telephony` on the same host port, so the spike PBX can no longer reach it and must stay stopped); `say.sh` is now a wrapper around `machinectl call phone-1 "<text>" [--urgent]`.
 
 Facts for M4/M5 design:
 

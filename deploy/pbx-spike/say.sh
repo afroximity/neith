@@ -1,14 +1,10 @@
 #!/bin/sh
-# Ring the Harel phone and speak the given Turkish text once: say.sh "Merhaba"
+# Ring the phone and speak the given text once: say.sh "Merhaba" [--urgent]
+# The spike PBX is retired (the HT802 registers to deploy/telephony), so this
+# goes through Neith: same voice, policy, quiet hours, budgets and audit.
 set -eu
 cd "$(dirname "$0")/../.."
-[ $# -ge 1 ] || { echo "usage: say.sh <text>" >&2; exit 2; }
-TEXT="$*"
-docker compose --env-file .env -f deploy/pbx-spike/compose.yaml exec -T -e TEXT="$TEXT" pbx sh -c '
-set -eu
-NAME=neith-say-$(date +%s)
-espeak-ng -v tr -s 140 -p 30 -a 180 -w /tmp/say.wav "$TEXT"
-sox /tmp/say.wav -r 8000 -c 1 -b 16 /usr/share/asterisk/sounds/$NAME.wav sinc 300-3400 gain -n -3
-printf "Channel: PJSIP/ht802-1\nCallerID: NEITH <100>\nMaxRetries: 0\nWaitTime: 30\nContext: neith\nExtension: say\nPriority: 1\nSet: NEITH_FILE=%s\n" "$NAME" > /tmp/neith.call
-mv /tmp/neith.call /var/spool/asterisk/outgoing/neith.call
-echo "queued $NAME"'
+[ $# -ge 1 ] || { echo "usage: say.sh <text> [--urgent]" >&2; exit 2; }
+URGENT=""
+if [ "${2:-}" = "--urgent" ]; then URGENT="--urgent"; fi
+exec docker compose exec -T neith machinectl call phone-1 "$1" $URGENT
